@@ -272,7 +272,7 @@ if $mod_enabled
     {%- endif %}
     {{note("Do by-slot resource overrides")}}
     run = CommandListOverrideSharedResources
-    {%- if cfg.texture_mode == 'HASH' %}
+    {%- if cfg.texture_mode == 'DHASH' %}
     {{note("Initialize dhash-based texture matching for current draw call")}}
     run = SnapshotInitialTextures
     {{note("Override textures using dhash-based matching")}}
@@ -316,7 +316,7 @@ if $mod_enabled
     {%- endfor %}
     {%- endif %}
     {%- endif %}
-    {%- if cfg.texture_mode == 'HASH' %}
+    {%- if cfg.texture_mode == 'DHASH' %}
     {{note("Reset textures in all ps-t slots back to captured for the current draw call.")}}
     run = RestoreInitialTextures
     {%- endif %}
@@ -355,7 +355,7 @@ filename = Textures/{{ texture.dds_export_name }}
 {%- endfor %}
 {%- endif %}
 
-{%- if cfg.texture_mode == 'HASH' %}
+{%- if cfg.texture_mode == 'DHASH' %}
 {{note("Textures matched by content dhash via kernel slot scan (ps-t[FilterTextureX])")}}
 {%- for texture_id, texture in enumerate(textures) %}
 {%- if texture.dhash %}

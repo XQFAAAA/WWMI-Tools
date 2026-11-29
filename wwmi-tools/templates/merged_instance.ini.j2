@@ -400,7 +400,7 @@ if $mod_enabled
     {%- if merged_object.components[component_index].objects | length > 0 %}
         {{note("Skip original draw call")}}
         handling = skip
-        {%- if cfg.texture_mode == 'HASH' %}
+        {%- if cfg.texture_mode == 'DHASH' %}
         {{note("Trigger resource overrides (bone data CBs) and do by-slot resource overrides")}}
         run = CommandListTriggerResourceOverrides
         run = CommandListOverrideSharedResources
@@ -568,7 +568,7 @@ filename = Textures/{{ texture.dds_export_name }}
 {%- endfor %}
 {%- endif %}
 
-{%- if cfg.texture_mode == 'HASH' %}
+{%- if cfg.texture_mode == 'DHASH' %}
 {{note("Textures matched by content dhash via kernel slot scan (ps-t[FilterTextureX])")}}
 {%- for texture_id, texture in enumerate(textures) %}
 {%- if texture.dhash %}

@@ -64,7 +64,7 @@ TANGENT_UV_LAYER_NAME = 'TANGENT_UV'
 
 class ObjectMergerWWMI(ObjectMerger):
     def __init__(self, **kwargs):
-        self._texture_mode = kwargs.pop('texture_mode', 'HASH')
+        self._texture_mode = kwargs.pop('texture_mode', 'DHASH')
         self._shader_texture_usage = kwargs.pop('shader_texture_usage', None)
         # Menu Switch (菜单切换) nodes collected from material node groups
         self._menu_switches = []
