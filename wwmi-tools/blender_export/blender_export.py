@@ -663,7 +663,7 @@ class ModExporter:
 
         if not self.cfg.partial_export:
             try:
-                self.textures = get_textures(self.object_source_folder, ['af26db30', '1320a071', '10d7937d', '87505b2b', 'e5df00a8', 'ec2fecec', 'd313d349'] if self.cfg.skip_known_cubemap_textures else [])
+                self.textures = get_textures(self.object_source_folder, [])
             except Exception as e:
                 raise ConfigError('object_source_folder', f"""
                     Specified sources folder contains textures with unknown or outdated name format!
