@@ -172,10 +172,15 @@ filename = Textures/Logo.dds
 
 {{note("Overrides textures via triggering [ResourceTextureX] sections by calling chechtextureoverride on ps-t slots")}}
 [CommandListTriggerResourceOverrides]
+{%- if cfg.texture_mode == 'DHASH' %}
+{{note("Initialize dhash-based texture matching for current draw call")}}
+run = SnapshotInitialTextures
+{%- else %}
 {{note("Trigger texture sections to replace texture with matching hash")}}
 {%- for slot_idx in range(cfg.max_ps_t + 1) %}
 CheckTextureOverride = ps-t{{ slot_idx }}
 {%- endfor %}
+{%- endif %}
 
 {{note("Overrides resources that are shared between VS calls")}}
 [CommandListOverrideSharedResources]
@@ -202,6 +207,10 @@ vb6 = null
 [CommandListCleanupSharedResources]
 {{note("Restore original vb0 so we can use its hash to match next call")}}
 vb0 = ref ResourceBypassVB0
+{%- if cfg.texture_mode == 'DHASH' %}
+{{note("Reset textures in all ps-t slots back to captured for the current draw call.")}}
+run = RestoreInitialTextures
+{%- endif %}
 
 {%- for component in extracted_object.components %}
 {%- set component_index = loop.index0 %}
@@ -273,8 +282,6 @@ if $mod_enabled
     {{note("Do by-slot resource overrides")}}
     run = CommandListOverrideSharedResources
     {%- if cfg.texture_mode == 'DHASH' %}
-    {{note("Initialize dhash-based texture matching for current draw call")}}
-    run = SnapshotInitialTextures
     {{note("Override textures using dhash-based matching")}}
     {%- for texture_id, texture in enumerate(textures) %}
     {%- if texture.dhash and (component_index in texture.components) %}
@@ -315,10 +322,6 @@ if $mod_enabled
 	{%- endif %}
     {%- endfor %}
     {%- endif %}
-    {%- endif %}
-    {%- if cfg.texture_mode == 'DHASH' %}
-    {{note("Reset textures in all ps-t slots back to captured for the current draw call.")}}
-    run = RestoreInitialTextures
     {%- endif %}
     {{note("Restore required parts of original context")}}
     run = CommandListCleanupSharedResources
