@@ -296,7 +296,8 @@ def write_objects(output_directory, objects: Dict[str, ObjectData], allow_missin
                     textures[texture.hash] = {
                         'path': texture.path,
                         'components': [],
-                        'dhash': ''
+                        'dhash': texture.dhash or '',
+                        'format': texture.format or ''
                     }
 
                 textures[texture.hash]['components'].append(str(component_id))
@@ -334,7 +335,11 @@ def write_objects(output_directory, objects: Dict[str, ObjectData], allow_missin
             path = Path(texture['path'])
             components = '-'.join(sorted(list(set(texture['components']))))
 
-            filename = f'Components-{components} t={texture_hash}{path.suffix}'
+            # 新格式（对齐上游 main）：文件名携带组件/格式/内容 dhash，供导出阶段解析
+            if not texture['dhash'] or not texture['format']:
+                print(f"WARNING! Texture {texture_hash} is missing dhash or format, "
+                      f"re-extract the frame dump with this WWMI Tools version.")
+            filename = f"c={components} f={texture['format']} t={texture_hash} d={texture['dhash']}{path.suffix}"
 
             shutil.copyfile(path, object_directory / filename)
 

@@ -1,5 +1,5 @@
 namespace = {{ namespace }}
-; WWMI BETA-9 INI
+; WWMI BETA-11 INI
 
 {%- macro note(text) %}{% if comment_code %}; {{ text }}{% else %};DEL{% endif %}{% endmacro %}
 
@@ -401,10 +401,18 @@ if $mod_enabled
         {{note("Skip original draw call")}}
         handling = skip
         {%- if cfg.texture_mode == 'HASH' %}
-        {{note("Trigger by-hash resource overrides")}}
+        {{note("Trigger resource overrides (bone data CBs) and do by-slot resource overrides")}}
         run = CommandListTriggerResourceOverrides
-        {{note("Do by-slot resource overrides")}}
         run = CommandListOverrideSharedResources
+        {{note("Initialize dhash-based texture matching for current draw call")}}
+        run = SnapshotInitialTextures
+        {{note("Override textures using dhash-based matching")}}
+        {%- for texture_id, texture in enumerate(textures) %}
+        {%- if texture.dhash and (component_index in texture.components) %}
+        {{note("Slot scan: bind texture replacement where slot content dhash matches")}}
+        ps-t[FilterTexture{{ texture_id }}] = ref ResourceTexture{{ texture_id }}
+        {%- endif %}
+        {%- endfor %}
         {%- for obj in merged_object.components[component_index].objects %}
         ; Draw {{ obj.name }}
         {%- if cfg.use_ini_toggles %}
@@ -415,6 +423,8 @@ if $mod_enabled
         drawindexed = {{ obj.index_count }}, {{ obj.index_offset }}, 0
         {%- endif %}
         {%- endfor %}
+        {{note("Reset textures in all ps-t slots back to captured for the current draw call.")}}
+        run = RestoreInitialTextures
         {%- elif cfg.texture_mode == 'SLOT' %}
         {{note("Trigger by-hash resource overrides")}}
         ; run = CommandListTriggerResourceOverrides
@@ -559,17 +569,19 @@ filename = Textures/{{ texture.dds_export_name }}
 {%- endif %}
 
 {%- if cfg.texture_mode == 'HASH' %}
-{%- for texture in textures %}
+{{note("Textures matched by content dhash via kernel slot scan (ps-t[FilterTextureX])")}}
+{%- for texture_id, texture in enumerate(textures) %}
+{%- if texture.dhash %}
 
-[ResourceTexture{{ loop.index0 }}]
+[ResourceTexture{{ texture_id }}]
 filename = Textures/{{ texture.filename }}
 
-[TextureOverrideTexture{{ loop.index0 }}]
-hash = {{ texture.hash }}
-match_priority = 0
-if $object_detected
-    this = ResourceTexture{{ loop.index0 }}
-endif
+[FilterTexture{{ texture_id }}]
+{%- if texture.format %}
+match_format = {{ texture.format }}
+{%- endif %}
+match_dhash = {{ texture.dhash }}
+{%- endif %}
 {%- endfor %}
 {%- endif %}
 

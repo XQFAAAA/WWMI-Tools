@@ -662,7 +662,16 @@ class ModExporter:
             set_user_context(self.context, user_context)
 
         if not self.cfg.partial_export:
-            self.textures = get_textures(self.object_source_folder, ['af26db30', '1320a071', '10d7937d', '87505b2b', 'e5df00a8', 'ec2fecec', 'd313d349'] if self.cfg.skip_known_cubemap_textures else [])
+            try:
+                self.textures = get_textures(self.object_source_folder, ['af26db30', '1320a071', '10d7937d', '87505b2b', 'e5df00a8', 'ec2fecec', 'd313d349'] if self.cfg.skip_known_cubemap_textures else [])
+            except Exception as e:
+                raise ConfigError('object_source_folder', f"""
+                    Specified sources folder contains textures with unknown or outdated name format!
+
+                    Please extract the object again from a new frame dump with this WWMI Tools version.
+
+                    Error: {e}
+                """)
 
             if self.cfg.write_ini:
                 try:

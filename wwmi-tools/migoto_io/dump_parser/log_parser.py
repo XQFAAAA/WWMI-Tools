@@ -22,6 +22,8 @@ class DrawIndexed:
 class CallParameters(Enum):
     Dispatch = auto()
     DrawIndexed = auto()
+    DHashes = auto()
+    TextureFormats = auto()
 
 
 class FrameDumpCall:
@@ -49,6 +51,19 @@ class FrameDumpCall:
         # SRV 绑定明细行：`0: view=0x... resource=0x... hash=... [orig_hash=...] [dhash=...]`
         self.srv_detail_pattern = re.compile(
             r'(\d+): view=\S+ resource=\S+ hash=([0-9a-f]+)(?: orig_hash=([0-9a-f]+))?(?: dhash=([0-9a-f]+))?'
+        )
+        # 资源行：hash=8位hash（可选 dhash=16位内容 hash），用于建立 hash -> dhash 映射
+        self.resource_data_pattern = re.compile(
+            r'^\s*\d+:\s+.*?\bhash=(?P<hash>[0-9a-fA-F]{8})'
+            r'(?:[^\r\n]*?\bdhash=(?P<dhash>[0-9a-fA-F]{16}))?[^\r\n]*$'
+        )
+        # Dumping Texture2D 行：槽位 hash + deduped 路径中的 DXGI 格式名
+        self.texture_data_pattern = re.compile(
+            r'-(?P<slot>[a-z][a-z0-9-]*)='
+            r'(?P<slot_hash>[0-9a-f]{8})'
+            r'(?:\((?P<orig_hash>[0-9a-f]{8})\))?'
+            r'.*?[\\/]deduped[\\/][^\\/]*-(?P<dxgi_format>[a-z0-9_]+)\.[^\\/\.]+',
+            re.IGNORECASE
         )
 
     def import_data(self, raw_log_entry):
@@ -87,6 +102,24 @@ class FrameDumpCall:
                 if dhash:
                     self.ps_texture_dhash[int(m.group(1))] = dhash
 
+    def import_resource_data(self, raw_line):
+        matches = list(self.resource_data_pattern.finditer(raw_line))
+        if not matches:
+            return
+        if len(matches) != 1:
+            raise ValueError(f'More than 1 data entries for pattern {self.resource_data_pattern} in {raw_line}')
+        match = matches[0]
+        self.parameters.setdefault(CallParameters.DHashes, {})[match.group('hash').lower()] = match.group('dhash')
+
+    def import_texture_data(self, raw_line):
+        matches = list(self.texture_data_pattern.finditer(raw_line))
+        if not matches:
+            return
+        if len(matches) != 1:
+            raise ValueError(f'More than 1 data entries for pattern {self.texture_data_pattern} in {raw_line}')
+        match = matches[0]
+        self.parameters.setdefault(CallParameters.TextureFormats, {})[match.group('slot_hash').lower()] = match.group('dxgi_format')
+
 
 class FrameDumpLog:
     def __init__(self, dump_path):
@@ -123,5 +156,12 @@ class FrameDumpLog:
                     )
                 call = FrameDumpCall(call_id)
                 self.calls[raw_call_id] = call
+            # 提取纹理 dhash 与 DXGI 格式（保留原行继续参与 import_data 解析，
+            # 不影响 DHASH_NG 模式依赖的 ps_texture_dhash 逻辑）
+            for line in raw_log_entry:
+                if "Dumping Texture2D" in line:
+                    call.import_texture_data(line)
+                elif "dhash" in line.lower():
+                    call.import_resource_data(line)
             # 正则匹配
             call.import_data(raw_log_entry)

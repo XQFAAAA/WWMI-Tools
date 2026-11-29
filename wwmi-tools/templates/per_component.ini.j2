@@ -1,5 +1,5 @@
 namespace = {{ namespace }}
-; WWMI BETA-9 INI
+; WWMI BETA-11 INI
 
 {%- macro note(text) %}{% if comment_code %}; {{ text }}{% else %};DEL{% endif %}{% endmacro %}
 
@@ -272,6 +272,17 @@ if $mod_enabled
     {%- endif %}
     {{note("Do by-slot resource overrides")}}
     run = CommandListOverrideSharedResources
+    {%- if cfg.texture_mode == 'HASH' %}
+    {{note("Initialize dhash-based texture matching for current draw call")}}
+    run = SnapshotInitialTextures
+    {{note("Override textures using dhash-based matching")}}
+    {%- for texture_id, texture in enumerate(textures) %}
+    {%- if texture.dhash and (component_index in texture.components) %}
+    {{note("Slot scan: bind texture replacement where slot content dhash matches")}}
+    ps-t[FilterTexture{{ texture_id }}] = ref ResourceTexture{{ texture_id }}
+    {%- endif %}
+    {%- endfor %}
+    {%- endif %}
     {%- if cfg.texture_mode == 'SLOT' %}
     {%- for group in slot_groups[component_index] %}
     {%- for node_group in group.node_groups %}
@@ -304,6 +315,10 @@ if $mod_enabled
 	{%- endif %}
     {%- endfor %}
     {%- endif %}
+    {%- endif %}
+    {%- if cfg.texture_mode == 'HASH' %}
+    {{note("Reset textures in all ps-t slots back to captured for the current draw call.")}}
+    run = RestoreInitialTextures
     {%- endif %}
     {{note("Restore required parts of original context")}}
     run = CommandListCleanupSharedResources
@@ -341,17 +356,19 @@ filename = Textures/{{ texture.dds_export_name }}
 {%- endif %}
 
 {%- if cfg.texture_mode == 'HASH' %}
-{%- for texture in textures %}
+{{note("Textures matched by content dhash via kernel slot scan (ps-t[FilterTextureX])")}}
+{%- for texture_id, texture in enumerate(textures) %}
+{%- if texture.dhash %}
 
-[ResourceTexture{{ loop.index0 }}]
+[ResourceTexture{{ texture_id }}]
 filename = Textures/{{ texture.filename }}
 
-[TextureOverrideTexture{{ loop.index0 }}]
-hash = {{ texture.hash }}
-match_priority = 0
-if $object_detected
-    this = ResourceTexture{{ loop.index0 }}
-endif
+[FilterTexture{{ texture_id }}]
+{%- if texture.format %}
+match_format = {{ texture.format }}
+{%- endif %}
+match_dhash = {{ texture.dhash }}
+{%- endif %}
 {%- endfor %}
 {%- endif %}
 
