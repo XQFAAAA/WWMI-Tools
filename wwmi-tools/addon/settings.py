@@ -190,7 +190,7 @@ class WWMI_Settings(bpy.types.PropertyGroup):
         name="Texture",
         description="Controls how textures are referenced in exported mod.ini",
         items=[
-            ('HASH', 'Hash', 'Reference textures by hash (default 3DMigoto style)'),
+            ('HASH', 'dHash', 'Matches textures by content dhash via ps-t[Filter] slot scan (requires new XXMI kernel)\nRequires re-extracted frame dump (c= f= t= d= filenames)\n按贴图内容 dhash 匹配槽位（需新版 XXMI 内核，dump 需重新提取）'),
             ('SLOT', 'Slot (NodeGroup)', 'Requires ShaderTextureUsage.json\nReads materials per object for texture slot overrides.\n读取物体的材质信息用于纹理槽位覆盖'),
             ('HASH_NG', 'Hash (NodeGroup)', 'Reference textures by hash\nRequires ShaderTextureUsage.json\n按槽位记录的 hash 匹配纹理'),
             ('DHASH_NG', 'dHash (NodeGroup)', 'Requires ShaderTextureUsage.json with dhash data (new XXMI kernel)\nMatches texture slots by content dhash via ps-t[Filter] slot scan\n(SnapshotInitialTextures/RestoreInitialTextures)\n按贴图内容 dhash 匹配槽位（需新版 XXMI 内核支持）'),
