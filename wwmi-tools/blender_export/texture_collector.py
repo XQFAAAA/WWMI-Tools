@@ -46,7 +46,13 @@ def parse_texture_filename(texture_path: Path) -> Texture | None:
     )
 
 
-def get_textures(object_source_folder: Path, exclude_hashes: List[str]):
+def get_textures(object_source_folder: Path, exclude_hashes: List[str], strict: bool = True):
+    """Collect textures from the object sources folder.
+
+    strict=True (dHash mode) requires the new `c= f= t= d=` filename format, since
+    dhash is read from the filename. Other modes rely on ShaderTextureUsage.json, so
+    strict=False skips textures with unknown/outdated names instead of failing.
+    """
     textures = {}
 
     for texture_path in object_source_folder.iterdir():
@@ -56,7 +62,10 @@ def get_textures(object_source_folder: Path, exclude_hashes: List[str]):
         texture = parse_texture_filename(texture_path)
 
         if texture is None:
-            raise ValueError(f"Failed to parse texture filename `{texture_path.name}`")
+            if strict:
+                raise ValueError(f"Failed to parse texture filename `{texture_path.name}`")
+            print(f"WARNING! Skipping texture with unknown or outdated name format `{texture_path.name}`")
+            continue
 
         if exclude_hashes and texture.hash in exclude_hashes:
             continue

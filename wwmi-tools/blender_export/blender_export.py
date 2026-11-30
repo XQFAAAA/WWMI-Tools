@@ -663,11 +663,17 @@ class ModExporter:
 
         if not self.cfg.partial_export:
             try:
-                self.textures = get_textures(self.object_source_folder, [])
+                # Only dHash mode reads dhash from the filename; SLOT/HASH_NG/DHASH_NG rely
+                # on ShaderTextureUsage.json and tolerate old extraction naming.
+                self.textures = get_textures(
+                    self.object_source_folder, [],
+                    strict=self.cfg.texture_mode == 'DHASH',
+                )
             except Exception as e:
                 raise ConfigError('object_source_folder', f"""
                     Specified sources folder contains textures with unknown or outdated name format!
 
+                    This is required for dHash mode to read texture dhash from filenames.
                     Please extract the object again from a new frame dump with this WWMI Tools version.
 
                     Error: {e}
