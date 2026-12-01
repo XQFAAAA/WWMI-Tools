@@ -3,6 +3,8 @@ namespace = {{ namespace }}
 
 {%- macro note(text) %}{% if comment_code %}; {{ text }}{% else %};DEL{% endif %}{% endmacro %}
 
+{%- set merged_bones_limit = 1024 %}
+
 ; Mod State -------------------------
 
 {%- if cfg.use_ini_toggles %}
@@ -48,19 +50,6 @@ global $mod_enabled = 0
 global $object_detected = 0
 {{note("Used to pass current merge status to CommandListMergeSkeleton and get resulting merge status")}}
 global $merge_status_id = 0
-{{note("Stores skeleton merging status of this component for current frame:")}}
-{{note("0 - neither regular nor special skeleton bones data was collected for this component")}}
-{{note("1 - only regular skeleton bones data was collected for this component")}}
-{{note("2 - both regular and special skeleton bones data was collected for this component")}}
-{%- for component in extracted_object.components %}
-global $merge_status_id_{{ loop.index0 }} = 0
-{%- endfor %}
-{%- if cfg.texture_mode == 'HASH_NG' and hash_ng %}
-{%- for component_idx in hash_ng.counters %}
-{{note("Stores current object index of Component %d being drawn to pick the right texture override" | format(component_idx))}}
-global $texture_component{{ component_idx }}_count = -1
-{%- endfor %}
-{%- endif %}
 {%- if cfg.use_ini_toggles %}
 ; Swap vars aka toggles defaults
 {%- for var in cfg.ini_toggles.vars %}
@@ -73,6 +62,10 @@ global persist {{ formatter.format_ini_drawvar(obj.name) }} = {% if cfg.use_list
 {%- endfor %}
 {%- endfor %}
 {%- endif %}
+{{note("Stores the instance id of the current draw call, captured from the marked Mesh Data CB (see TextureOverrideMeshDataCB)")}}
+global $instance_id = 0
+{{note("Stores the instance id of the last draw call of the previous frame, used as fallback for single instance")}}
+global $last_instance_id = 0
 {%- if menu_switches %}
 {{note("Menu Switch (菜单切换) resource aliases, default to the first connected texture of each switch")}}
 {%- for switch in menu_switches %}
@@ -80,14 +73,28 @@ ResourceTexture{{ switch.identifier }} = ref ResourceTexture{{ switch.inputs[0] 
 {%- endfor %}
 {%- endif %}
 
+{{note("Stores instance ids of pooled skeleton buffers, one slot per instance")}}
+{{note("The slot index of each instance's skeleton buffer is recorded via `$PoolInstanceID[#PoolMergedSkeletonRW[$instance_id]] = $instance_id` when its skeleton is first merged")}}
+[PoolInstanceID]
+pool_size = {{ cfg.mod_merged_instance_count }}
+pool_index_type = fifo
+pool_variable_default_value = 0
+{%- for component in extracted_object.components %}
+{{note("Stores skeleton merge status of Component %d per instance (indexed by $instance_id):" | format(loop.index0))}}
+{{note("0 - neither regular nor special skeleton bones data was collected for this component")}}
+{{note("1 - only regular skeleton bones data was collected for this component")}}
+{{note("2 - both regular and special skeleton bones data was collected for this component")}}
+[PoolMergeStatus_{{ loop.index0 }}]
+pool_size = {{ cfg.mod_merged_instance_count }}
+pool_index_type = fifo
+pool_variable_default_value = 0
+{%- endfor %}
+
 {{note("List of commands executed for every frame")}}
 [Present]
 if $object_detected
     if $mod_enabled
         post $object_detected = 0
-        {%- if merged_object.blend_remap_count > 0 %}
-        run = CommandListInitializeBlendRemaps
-        {%- endif %}
         {%- if cfg.use_ini_toggles %}
         run = CommandListProcessToggles
         {%- endif %}
@@ -134,114 +141,29 @@ endif
 
 {{note("Copes hard to make merged skeleton work with WuWa 1.1+ pipeline")}}
 [CommandListUpdateMergedSkeleton]
-{{note("Reset skeleton merge status for all components")}}
+{{note("Remember the instance id of the last draw call of the previous frame, used as fallback for single instance")}}
+$last_instance_id = $instance_id
+{{note("Reset skeleton merge status for all components (per instance via pool)")}}
 {%- for component in extracted_object.components %}
-$merge_status_id_{{ loop.index0 }} = 0
+$PoolMergeStatus_{{ loop.index0 }}[*] = 0
 {%- endfor %}
 {{note("Copy skeleton merged in previous frame to new buffer so we could force it to vs-cb4 slot")}}
 ResourceMergedSkeleton = copy ResourceMergedSkeletonRW
 {{note("Copy extra skeleton merged in previous frame to new buffer so we could force it to vs-cb3 slot")}}
 {{note("Yes, skeletons in vs-cb3 and vs-cb4 are slightly different, so we need to merge both for AA and outlines to work correctly")}}
 ResourceExtraMergedSkeleton = copy ResourceExtraMergedSkeletonRW
-{%- if merged_object.blend_remap_count > 0 %}
-run = CommandListRemapMergedSkeleton
-{%- endif %}
-
-{%- if merged_object.blend_remap_count > 0 %}
-
-[ResourceMergedSkeletonRemap]
-[ResourceExtraMergedSkeletonRemap]
+{%- for instance in range(cfg.mod_merged_instance_count) %}
+{{note("Copy pooled skeleton of pool slot %d merged in previous frame so it could be forced to vs-cb slots" | format(instance))}}
+PoolMergedSkeleton[$PoolInstanceID[{{ instance }}]] = copy PoolMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
+{%- endfor %}
+{%- for instance in range(cfg.mod_merged_instance_count) %}
+{{note("Copy pooled extra skeleton of pool slot %d merged in previous frame so it could be forced to vs-cb slots" | format(instance))}}
+PoolExtraMergedSkeleton[$PoolInstanceID[{{ instance }}]] = copy PoolExtraMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
+{%- endfor %}
 
 [ResourceBlendBufferOverride]
 [ResourceExtraMergedSkeletonOverride]
 [ResourceMergedSkeletonOverride]
-
-[ResourceRemappedBlendBufferRW]
-[ResourceRemappedSkeletonRW]
-[ResourceExtraRemappedSkeletonRW]
-
-{%- for component in merged_object.components %}
-{%- if component.blend_remap_vg_count > 0 %}
-
-[ResourceRemappedBlendBufferComponent{{ loop.index0 }}]
-[ResourceRemappedSkeletonComponent{{ loop.index0 }}]
-[ResourceExtraRemappedSkeletonComponent{{ loop.index0 }}]
-{%- endif %}
-{%- endfor %}
-
-{{note("Prepares copies of Blend.buf with remapped VG ids for each component with blend remap")}}
-[CommandListInitializeBlendRemaps]
-local $blend_remaps_initialized
-if !$blend_remaps_initialized
-    {{note("Initialize empty merged skeleton temp buffers to use in remapping")}}
-    ResourceRemappedSkeletonRW = copy ResourceMergedSkeletonRW
-    ResourceExtraRemappedSkeletonRW = copy ResourceExtraMergedSkeletonRW
-
-    {{note("Specify how many vertices to process, used to properly allocate CS dispatch size")}}
-    $\WWMIv1\custom_vertex_count = $mesh_vertex_count
-    {{note("Specify how many VGs are stored in Blend.buf for each vertex (usually it's 4, but i.e. Zani's ult torso uses 8)")}}
-    $\WWMIv1\weights_per_vertex_count = {{ buffers['BlendRemapVertexVG'].layout.semantics[0].get_num_values() }}
-    {{note("Pass resource with all VG maps used for all Blend.buf remapping calls")}}
-    cs-t34 = ref ResourceBlendRemapReverseBuffer
-    {{note("Pass 16-bit VG ids of each vertex (original Blend.buf is 8-bit and cannot store VG ids above 255)")}}
-    cs-t35 = ref ResourceBlendRemapVertexVGBuffer
-
-    {%- for component in merged_object.components %}
-    {%- if component.blend_remap_vg_count > 0 %}
-
-    {{note("Specify which remap data to use from ResourceBlendRemapReverseBuffer")}}
-    $\WWMIv1\blend_remap_id = {{ component.blend_remap_id }}
-    $\WWMIv1\blend_remap_bone_count = 1024
-    {{note("Copy original Blend.buf from resource without specified `stride` to temp resource")}}
-    {{note("We cannot use default ResourceBlendBuffer since CS cannot address it fully due to `stride`")}}
-    ResourceRemappedBlendBufferRW = copy ResourceBlendBufferNoStride
-    {{note("Pass temp resource to CS")}}
-    cs-u4 = ref ResourceRemappedBlendBufferRW
-    {{note("Run CS to remap VG ids in temp resource")}}
-    run = CustomShader\WWMIv1\BlendRemapper
-    {{note("Copy remapped temp resource to permanent storage")}}
-    ResourceRemappedBlendBufferComponent{{ loop.index0 }} = copy ResourceRemappedBlendBufferRW
-    {{note("Copy D3D11_BUFFER_DESC from original Blend.buf, since game expects buffer with correct `stride`")}}
-    ResourceRemappedBlendBufferComponent{{ loop.index0 }} = copy_desc ResourceBlendBuffer
-    {%- endif %}
-    {%- endfor %}
-
-    $blend_remaps_initialized = 1
-endif
-
-{{note("Remaps VG ids in merged skeleton buffers for each component with blend remap")}}
-[CommandListRemapMergedSkeleton]
-{{note("Copy merged skeleton buffers to use them as inputs for all SkeletonRemapper calls in current frame")}}
-{{note("FIXME: for some reason usage of ResourceMergedSkeleton and ResourceExtraMergedSkeleton crashes the modded pipeline, even though they're created just before this call via `copy` as well and only used to be passed to vs-cb4 and vs-cb3")}}
-ResourceMergedSkeletonRemap = copy ResourceMergedSkeletonRW
-ResourceExtraMergedSkeletonRemap = copy ResourceExtraMergedSkeletonRW
-
-{{note("Pass resource with all VG maps used for merged skeleton remapping calls")}}
-cs-t37 = ResourceBlendRemapForwardBuffer
-
-{%- for component in merged_object.components %}
-{%- if component.blend_remap_vg_count > 0 %}
-
-{{note("Remap Component%d Merged Skeleton" | format(loop.index0))}}
-{{note("Specify which remap data to use from ResourceBlendRemapForwardBuffer")}}
-$\WWMIv1\blend_remap_id = {{ component.blend_remap_id }}
-$\WWMIv1\blend_remap_bone_count = 1024
-{{note("Specify how many VGs to process, used to properly allocate CS dispatch size")}}
-$\WWMIv1\vg_count = {{ component.blend_remap_vg_count }}
-{{note("Remap merged skeleton for Component%d to use in all draw calls of current frame" | format(loop.index0))}}
-cs-t38 = ResourceMergedSkeletonRemap
-cs-u5 = ResourceRemappedSkeletonRW
-run = CustomShader\WWMIv1\SkeletonRemapper
-ResourceRemappedSkeletonComponent{{ loop.index0 }} = copy ResourceRemappedSkeletonRW
-{{note("Remap second merged skeleton for Component%d to use in all draw calls of current frame" | format(loop.index0))}}
-$\WWMIv1\blend_remap_bone_count = 1024
-cs-t38 = ResourceExtraMergedSkeletonRemap
-cs-u5 = ResourceExtraRemappedSkeletonRW
-run = CustomShader\WWMIv1\SkeletonRemapper
-ResourceExtraRemappedSkeletonComponent{{ loop.index0 }} = copy ResourceExtraRemappedSkeletonRW
-{%- endif %}
-{%- endfor %}
-{%- endif %}
 
 ; Resources: Mod Info -------------------------
 
@@ -302,6 +224,22 @@ hash = {{ extracted_object.cb4_hash }}
 match_priority = 0
 filter_index = 3381.7777
 
+{{note("Marks Mesh Data CB resource (universal hash 358d62cb) with arbitrary value 3380.7777")}}
+{{note("Allows to capture the instance id of the current draw call from vs-cb2/vs-cb3 into $instance_id")}}
+[TextureOverrideMeshDataCB]
+hash = 358d62cb
+match_priority = 0
+filter_index = 3380.7777
+
+{{note("模型变换ID作为实例ID")}}
+{{note("The model transformation ID is used as the instance ID")}}
+[CommandListGetInstanceID]
+if vs-cb2 == 3380.7777
+    $instance_id = @vs-cb2
+elif vs-cb3 == 3380.7777
+    $instance_id = @vs-cb3
+endif
+
 {{note("Updates merged skeleton buffers with skeleton data of calling component")}}
 {{note("The main problem is we can't reliably identify type of skeleton just from the buffer alone since both have the same hash")}}
 {{note("Luckily, any relevant shader call within the stack has one of the following slot usage patterns:")}}
@@ -311,6 +249,7 @@ filter_index = 3381.7777
 {{note("So by the time we've finished processing the stack we can reliably grab:")}}
 {{note("* Regular skeleton from vs-cb4 (pattern 2 or 3), since special skeleton never goes there")}}
 {{note("* Special skeleton from vs-cb3 (pattern 3), since we know for sure that regular currently is in vs-cb4")}}
+{{note("Since $instance_id records the instance id of the current draw call (captured from the marked Mesh Data CB), each instance merges its own skeleton only once per frame")}}
 [CommandListMergeSkeleton]
 {{note("Here we're using $merge_status_id as both 'function' input aka argument and return result")}}
 {{note("We're doing so to prevent wasting compute resources on job that's already done for current frame")}}
@@ -321,12 +260,15 @@ if $merge_status_id == 0
 	if vs-cb4 == 3381.7777
         {{note("Pass constant buffer with regular skeleton data to copy bones from")}}
 		cs-cb8 = ref vs-cb4
-        {{note("Pass buffer that gonna store regular skeleton data of all components")}}
-		cs-u6 = ResourceMergedSkeletonRW
+        {{note("Associate the instance id with the pool slot of this instance's skeleton buffer")}}
+        {{note("Accessing a not-yet-allocated pool slot auto-allocates it (see PoolMergedSkeletonRW template)")}}
+        $PoolInstanceID[#PoolMergedSkeletonRW[$instance_id]] = $instance_id
+        {{note("Pass the pooled skeleton buffer of this instance to store regular skeleton data of all components")}}
+        cs-u6 = PoolMergedSkeletonRW[$instance_id]
         {{note("Set custom scale for skeleton, changing size of the entire model")}}
-		$\WWMIv1\custom_mesh_scale = {{ '%0.2f'| format(skeleton_scale) }}
-        {{note("Run Skeleton Merger CS to merge regular skeleton data of current component into ResourceMergedSkeletonRW")}}
-		run = CustomShader\WWMIv1\SkeletonMerger
+        $\WWMIv1\custom_mesh_scale = {{ '%0.2f'| format(skeleton_scale) }}
+        {{note("Run Skeleton Merger CS to merge regular skeleton data of current component into this instance's buffer")}}
+        run = CustomShader\WWMIv1\SkeletonMerger
         {{note("Memorize that we've merged regular skeleton data of current frame")}}
 		$merge_status_id = 1
 	endif
@@ -339,12 +281,14 @@ if $merge_status_id == 1
 	if vs-cb4 == 3381.7777 && vs-cb3 == 3381.7777
         {{note("Pass constant buffer with special skeleton data to copy bones from")}}
 		cs-cb8 = ref vs-cb3
-        {{note("Pass buffer that gonna store special skeleton data of all components")}}
-		cs-u6 = ResourceExtraMergedSkeletonRW
+        {{note("The special skeleton always follows the regular skeleton of the same instance, so its pool slot is the same")}}
+        ; $PoolInstanceID[#PoolExtraMergedSkeletonRW[$instance_id]] = $instance_id
+        {{note("Pass the pooled extra skeleton buffer of this instance to store special skeleton data of all components")}}
+        cs-u6 = PoolExtraMergedSkeletonRW[$instance_id]
         {{note("Set custom scale for skeleton, changing size of the entire model")}}
-		$\WWMIv1\custom_mesh_scale = {{ '%0.2f'| format(skeleton_scale) }}
-        {{note("Run Skeleton Merger CS to merge special skeleton data of current component into ResourceExtraMergedSkeletonRW")}}
-		run = CustomShader\WWMIv1\SkeletonMerger
+        $\WWMIv1\custom_mesh_scale = {{ '%0.2f'| format(skeleton_scale) }}
+        {{note("Run Skeleton Merger CS to merge special skeleton data of current component into this instance's buffer")}}
+        run = CustomShader\WWMIv1\SkeletonMerger
         {{note("Memorize that we've merged both regular and special skeleton data of current frame")}}
 		$merge_status_id = 2
 	endif
@@ -352,15 +296,8 @@ endif
 
 {{note("Overrides textures via triggering [ResourceTextureX] sections by calling chechtextureoverride on ps-t slots")}}
 [CommandListTriggerResourceOverrides]
-{%- if cfg.texture_mode == 'DHASH' %}
 {{note("Initialize dhash-based texture matching for current draw call")}}
 run = SnapshotInitialTextures
-{%- else %}
-{{note("Trigger texture sections to replace texture with matching hash")}}
-{%- for slot_idx in range(cfg.max_ps_t + 1) %}
-CheckTextureOverride = ps-t{{ slot_idx }}
-{%- endfor %}
-{%- endif %}
 {{note("Trigger callbacks on bone data CBs to assign them filter_index")}}
 {{note("These buffers cannot be replaced directly via `this` as their hash is widely used by many objects")}}
 CheckTextureOverride = vs-cb3
@@ -382,42 +319,33 @@ vb2 = ResourceTexcoordBuffer
 {%- if "Color" in buffers.keys() %}
 vb3 = ResourceColorBuffer
 {%- endif %}
-{% if merged_object.blend_remap_count == 0 -%}
-vb4 = ResourceBlendBuffer
-{{note("Pass merged skeleton is resource matches marked Bones Data CB")}}
+{{note("Use 16-bit blend buffer to support VG ids above 255 (up to 65535)")}}
+vb4 = ResourceBlendBuffer_R16
+{{note("Restore 16-bit format/offset of blend semantics in the game's vb4 declaration")}}
+vb4->ElementFormat(ATTRIBUTE, 3) = R16G16B16A16_UINT
+vb4->ElementFormat(ATTRIBUTE, 14) = R16G16B16A16_UINT
+vb4->ElementFormat(ATTRIBUTE, 4) = R16G16B16A16_UNORM
+vb4->ElementFormat(ATTRIBUTE, 15) = R16G16B16A16_UNORM
+vb4->ElementOffset(ATTRIBUTE, 3) = 0
+vb4->ElementOffset(ATTRIBUTE, 14) = 8
+vb4->ElementOffset(ATTRIBUTE, 4) = 16
+vb4->ElementOffset(ATTRIBUTE, 15) = 24
+{{note("解决单实例时，因闪避受击动作导致模型变换矩阵vs-cb2指针变化，导致1帧重置收集的问题")}}
+{{note("使用上一帧的末尾实例ID")}}
+{{note("显然对于场景多实例时，其中发生实例ID变更时，仍有1帧的瑕疵")}}
+local $l_instance_id = $instance_id
+if #PoolMergedSkeleton[$instance_id] == -1
+    $l_instance_id = $last_instance_id
+endif
+{{note("Pass merged skeleton of the current instance (identified by $instance_id) to bones data CB slots")}}
 if vs-cb4 == 3381.7777
-    vs-cb4 = ref ResourceMergedSkeleton
+    vs-cb4 = ref PoolMergedSkeleton[$l_instance_id]
     if vs-cb3 == 3381.7777
-        vs-cb3 = ref ResourceExtraMergedSkeleton
+        vs-cb3 = ref PoolExtraMergedSkeleton[$l_instance_id]
     endif
 elif vs-cb3 == 3381.7777
-    vs-cb3 = ref ResourceMergedSkeleton
+    vs-cb3 = ref PoolMergedSkeleton[$l_instance_id]
 endif
-{%- else -%}
-if ResourceBlendBufferOverride === null
-    {{note("Use non-remapped Blend.buf and merged skeleton")}}
-    vb4 = ResourceBlendBuffer
-    if vs-cb4 == 3381.7777
-        vs-cb4 = ref ResourceMergedSkeleton
-		if vs-cb3 == 3381.7777
-			vs-cb3 = ref ResourceExtraMergedSkeleton
-		endif
-	elif vs-cb3 == 3381.7777
-		vs-cb3 = ref ResourceMergedSkeleton
-    endif
-else
-    {{note("Use blend remap proxy buffers")}}
-    vb4 = ref ResourceBlendBufferOverride
-    if vs-cb4 == 3381.7777
-        vs-cb4 = ref ResourceMergedSkeletonOverride
-		if vs-cb3 == 3381.7777
-			vs-cb3 = ref ResourceExtraMergedSkeletonOverride
-		endif
-	elif vs-cb3 == 3381.7777
-		vs-cb3 = ref ResourceMergedSkeletonOverride
-    endif
-endif
-{%- endif %}
 {%- if unrestricted_custom_shape_keys and merged_object.shapekeys.vertex_count > 0 %}
 vb6 = null
 {%- endif %}
@@ -426,57 +354,44 @@ vb6 = null
 [CommandListCleanupSharedResources]
 {{note("Restore original vb0 so we can use its hash to match next call")}}
 vb0 = ref ResourceBypassVB0
-{%- if merged_object.blend_remap_count > 0 %}
-{{note("Reset blend remap proxy buffers")}}
-{{note("(makes next CommandListOverrideSharedResources call to use non-remapped Blend.buf and merged skeleton by default)")}}
 if ResourceBlendBufferOverride !== null
     ResourceBlendBufferOverride = null
     ResourceMergedSkeletonOverride = null
     ResourceExtraMergedSkeletonOverride = null
 endif
-{%- endif %}
-{%- if cfg.texture_mode == 'DHASH' %}
 {{note("Reset textures in all ps-t slots back to captured for the current draw call.")}}
 run = RestoreInitialTextures
-{%- endif %}
 
 {%- for component in extracted_object.components %}
 {%- set component_index = loop.index0 %}
-{%- set is_hash_ng = cfg.texture_mode == 'HASH_NG' and hash_ng and merged_object.components[loop.index0].objects | selectattr('material') | list | length > 0 %}
-{%- set is_dhash_ng = cfg.texture_mode == 'DHASH_NG' and dhash_ng and merged_object.components[loop.index0].objects | selectattr('material') | list | length > 0 %}
 
-{{note("Override draw calls for Component %d" | format(loop.index0))}}
-[TextureOverrideComponent{{ loop.index0 }}]
+{{note("Override draw calls for Component %d" | format(component_index))}}
+[TextureOverrideComponent{{ component_index }}]
 hash = {{ extracted_object.vb0_hash }}
 match_first_index = {{ component.index_offset }}
 match_index_count = {{ component.index_count }}
 {{note("Signal our mod that object is found on screen and we can start overriding it")}}
 $object_detected = 1
 if $mod_enabled
-    {{note("Try to get skeleton data from each call of the stack until merge status is 2 (see Constants for details)")}}
-    if $merge_status_id_{{ loop.index0 }} != 2
+    {{note("Capture the instance id of the current draw call from the marked Mesh Data CB (see CommandListGetInstanceID)")}}
+    run = CommandListGetInstanceID
+    {{note("Try to get skeleton data of the current instance until merge status is 2 (see Constants for details)")}}
+    if $PoolMergeStatus_{{ component_index }}[$instance_id] != 2
         {{note("Configure SkeletonMerger shader based on VG layout of current component")}}
-        $\WWMIv1\vg_offset = {{ extracted_object.components[loop.index0].vg_offset }}
-        $\WWMIv1\vg_count = {{ extracted_object.components[loop.index0].vg_count }}
+        $\WWMIv1\vg_offset = {{ extracted_object.components[component_index].vg_offset }}
+        $\WWMIv1\vg_count = {{ extracted_object.components[component_index].vg_count }}
         {{note("Pass current merge status to MergeSkeleton command list")}}
-		$merge_status_id = $merge_status_id_{{ loop.index0 }}
+        $merge_status_id = $PoolMergeStatus_{{ component_index }}[$instance_id]
         {{note("Execute MergeSkeleton command list, updated merge status will be written to $merge_status_id")}}
-		run = CommandListMergeSkeleton
+        run = CommandListMergeSkeleton
         {{note("Remember merge status locally")}}
-		$merge_status_id_{{ loop.index0 }} = $merge_status_id
-	endif
-    {{note("Override draw call if we have merged skeleton ready")}}
-    if ResourceMergedSkeleton !== null
-    {%- if merged_object.components[loop.index0].objects | length > 0 %}
+        $PoolMergeStatus_{{ component_index }}[$instance_id] = $merge_status_id
+    endif
+    {{note("Override draw call if we have a merged skeleton ready for the current instance")}}
+    ; if #PoolMergedSkeleton[$instance_id] !== -1
+    {%- if merged_object.components[component_index].objects | length > 0 %}
         {{note("Skip original draw call")}}
         handling = skip
-        {%- if merged_object.components[loop.index0].blend_remap_vg_count > 0 %}
-        {{note("Plug-in active blend remap data for this component")}}
-        ResourceBlendBufferOverride = ref ResourceRemappedBlendBufferComponent{{ loop.index0 }}
-        ResourceMergedSkeletonOverride = ref ResourceRemappedSkeletonComponent{{ loop.index0 }}
-        ResourceExtraMergedSkeletonOverride = ref ResourceExtraRemappedSkeletonComponent{{ loop.index0 }}
-        {%- endif %}
-        {%- if cfg.texture_mode == 'DHASH' %}
         {{note("Trigger resource overrides (dhash snapshot + bone data CBs) and do by-slot resource overrides")}}
         run = CommandListTriggerResourceOverrides
         run = CommandListOverrideSharedResources
@@ -487,7 +402,7 @@ if $mod_enabled
         ps-t[FilterTexture{{ texture_id }}] = ref ResourceTexture{{ texture_id }}
         {%- endif %}
         {%- endfor %}
-        {%- for obj in merged_object.components[loop.index0].objects %}
+        {%- for obj in merged_object.components[component_index].objects %}
         ; Draw {{ obj.name }}
         {%- if cfg.use_ini_toggles %}
         if {{ formatter.format_ini_drawvar(obj.name) }}
@@ -497,113 +412,6 @@ if $mod_enabled
         drawindexed = {{ obj.index_count }}, {{ obj.index_offset }}, 0
         {%- endif %}
         {%- endfor %}
-        {%- elif cfg.texture_mode == 'SLOT' %}
-        {{note("Trigger by-hash resource overrides")}}
-        ; run = CommandListTriggerResourceOverrides
-        {{note("Do by-slot resource overrides")}}
-        run = CommandListOverrideSharedResources
-        {%- for group in slot_groups[component_index] %}
-        {%- for node_group in group.node_groups %}
-        {% if loop.first %}if{% else %}elif{% endif %}{%- for input in node_group.inputs %}{% if input.format %} {{input.slot}}->format == {{input.format.value}} &&{% endif %}{%- endfor %} 1
-            {%- for input in node_group.inputs %}
-            {{input.slot}} = ref ResourceTexture{{ input.resource_name }}
-            {%- endfor %}
-        {%- endfor %}
-        {%- if group.node_groups %}
-        endif
-        {%- endif %}
-        {%- for obj in group.objects %}
-        ; Draw {{ obj.name }}
-        {%- if cfg.use_ini_toggles %}
-        if {{ formatter.format_ini_drawvar(obj.name) }}
-			drawindexed = {{ obj.index_count }}, {{ obj.index_offset }}, 0
-        endif
-        {%- else %}
-		drawindexed = {{ obj.index_count }}, {{ obj.index_offset }}, 0
-        {%- endif %}
-        {%- endfor %}
-        {%- endfor %}
-        {%- elif cfg.texture_mode == 'HASH_NG' %}
-        {%- if is_hash_ng %}
-        {{note("Do by-slot resource overrides")}}
-        run = CommandListOverrideSharedResources
-        {{note("Save original ps-t textures once so they can be restored after each draw call")}}
-        run = CommandListBackupTexture
-        {%- for group in hash_ng.draw_groups[component_index] %}
-        {{note("Pick the right texture override for this material group")}}
-        $texture_component{{ component_index }}_count = {{ group.group_idx }}
-        {{note("Trigger by-hash resource overrides")}}
-        run = CommandListTriggerResourceOverrides
-        {%- for obj in group.objects %}
-        ; Draw {{ obj.name }}
-        {%- if cfg.use_ini_toggles %}
-        if {{ formatter.format_ini_drawvar(obj.name) }}
-			drawindexed = {{ obj.index_count }}, {{ obj.index_offset }}, 0
-        endif
-        {%- else %}
-		drawindexed = {{ obj.index_count }}, {{ obj.index_offset }}, 0
-        {%- endif %}
-        {%- endfor %}
-        {{note("Restore original textures")}}
-        run = CommandListRestoreTexture
-        {%- endfor %}
-        $texture_component{{ component_index }}_count = -1
-        {%- else %}
-        {{note("Trigger by-hash resource overrides")}}
-        run = CommandListTriggerResourceOverrides
-        {{note("Do by-slot resource overrides")}}
-        run = CommandListOverrideSharedResources
-        {%- for obj in merged_object.components[loop.index0].objects %}
-        ; Draw {{ obj.name }}
-        {%- if cfg.use_ini_toggles %}
-        if {{ formatter.format_ini_drawvar(obj.name) }}
-			drawindexed = {{ obj.index_count }}, {{ obj.index_offset }}, 0
-        endif
-        {%- else %}
-		drawindexed = {{ obj.index_count }}, {{ obj.index_offset }}, 0
-        {%- endif %}
-        {%- endfor %}
-        {%- endif %}
-        {%- elif cfg.texture_mode == 'DHASH_NG' %}
-        {%- if is_dhash_ng %}
-        {{note("Do by-slot resource overrides")}}
-        run = CommandListOverrideSharedResources
-        {{note("Snapshot current textures once; each group re-binds by content dhash and restores after drawing")}}
-        run = SnapshotInitialTextures
-        {%- for group in dhash_ng.draw_groups[component_index] %}
-        {%- for tex in group.textures %}
-        {{note("Slot scan: bind texture replacement where slot content dhash matches")}}
-        ps-t[{{ tex.filter_name }}] = ref ResourceTexture{{ tex.resource_name }}
-        {%- endfor %}
-        {%- for obj in group.objects %}
-        {%- if cfg.use_ini_toggles %}
-        if {{ formatter.format_ini_drawvar(obj.name) }}
-			drawindexed = {{ obj.index_count }}, {{ obj.index_offset }}, 0
-        endif
-        {%- else %}
-		drawindexed = {{ obj.index_count }}, {{ obj.index_offset }}, 0
-        {%- endif %}
-        {%- endfor %}
-        {{note("Restore snapshot textures so the next group matches on original content")}}
-        run = RestoreInitialTextures
-        {%- endfor %}
-        {%- else %}
-        {{note("Trigger by-hash resource overrides")}}
-        run = CommandListTriggerResourceOverrides
-        {{note("Do by-slot resource overrides")}}
-        run = CommandListOverrideSharedResources
-        {%- for obj in merged_object.components[loop.index0].objects %}
-        ; Draw {{ obj.name }}
-        {%- if cfg.use_ini_toggles %}
-        if {{ formatter.format_ini_drawvar(obj.name) }}
-			drawindexed = {{ obj.index_count }}, {{ obj.index_offset }}, 0
-        endif
-        {%- else %}
-		drawindexed = {{ obj.index_count }}, {{ obj.index_offset }}, 0
-        {%- endif %}
-        {%- endfor %}
-        {%- endif %}
-        {%- endif %}
         {{note("Restore required parts of original context")}}
         run = CommandListCleanupSharedResources
     {%- else %}
@@ -617,20 +425,13 @@ if $mod_enabled
         {{note("Restore required parts of original context")}}
         ; run = CommandListCleanupSharedResources
     {%- endif %}
-    endif
+    ; endif
 endif
 
 {%- endfor %}
 
 ; Shading: Textures -------------------------
 
-{%- if cfg.texture_mode == 'SLOT' and slot_textures %}
-{%- for texture in slot_textures %}
-
-[ResourceTexture{{ texture.resource_name }}]
-filename = Textures/{{ texture.dds_export_name }}
-{%- endfor %}
-{%- endif %}
 
 {%- if menu_switches %}
 {{note("Menu Switch resources are aliased at runtime by ListGUI, no static filename is needed")}}
@@ -640,7 +441,6 @@ filename = Textures/{{ texture.dds_export_name }}
 {%- endfor %}
 {%- endif %}
 
-{%- if cfg.texture_mode == 'DHASH' %}
 {{note("Textures matched by content dhash via kernel slot scan (ps-t[FilterTextureX])")}}
 {%- for texture_id, texture in enumerate(textures) %}
 {%- if texture.dhash %}
@@ -655,76 +455,8 @@ match_format = {{ texture.format }}
 match_dhash = {{ texture.dhash }}
 {%- endif %}
 {%- endfor %}
-{%- endif %}
 
-{%- if cfg.texture_mode == 'HASH_NG' and hash_ng %}
-{%- for slot_idx in range(cfg.max_ps_t + 1) %}
-[ResourceBackup_ps-t{{ slot_idx }}]
-{%- endfor %}
 
-{{note("Saves original ps-t textures so they can be restored after each draw call")}}
-[CommandListBackupTexture]
-{%- for slot_idx in range(cfg.max_ps_t + 1) %}
-ResourceBackup_ps-t{{ slot_idx }} = ref ps-t{{ slot_idx }}
-{%- endfor %}
-
-{{note("Restores original ps-t textures after each draw call")}}
-[CommandListRestoreTexture]
-{%- for slot_idx in range(cfg.max_ps_t + 1) %}
-ps-t{{ slot_idx }} = ref ResourceBackup_ps-t{{ slot_idx }}
-{%- endfor %}
-
-{%- for hash, choices in hash_ng.hash_groups.items() %}
-
-[TextureOverrideTexture{{ loop.index0 }}]
-hash = {{ hash }}
-match_priority = 0
-{%- for choice in choices %}
-{% if loop.first %}if{% else %}elif{% endif %} $texture_component{{ choice.component_idx }}_count == {{ choice.group_idx }}
-    this = ref ResourceTexture{{ choice.resource_name }}
-{%- endfor %}
-endif
-{%- endfor %}
-
-{%- for texture in hash_ng_textures %}
-
-[ResourceTexture{{ texture.resource_name }}]
-filename = Textures/{{ texture.filename }}
-{%- endfor %}
-{%- elif cfg.texture_mode == 'HASH_NG' %}
-{%- for texture in hash_ng_overrides %}
-
-[TextureOverrideTexture{{ loop.index0 }}]
-hash = {{ texture.hash }}
-match_priority = 0
-if $object_detected
-    this = ResourceTexture{{ texture.resource_name }}
-endif
-{%- endfor %}
-
-{%- for texture in hash_ng_textures %}
-
-[ResourceTexture{{ texture.resource_name }}]
-filename = Textures/{{ texture.filename }}
-{%- endfor %}
-{%- endif %}
-
-{%- if cfg.texture_mode == 'DHASH_NG' and dhash_ng %}
-{{note("Filter sections: the kernel slot-scans ps-tN and binds the matching slot where content dhash matches")}}
-{%- for filter in dhash_ng.filters %}
-
-[{{ filter.filter_name }}]
-match_dhash = {{ filter.dhash }}
-{%- if filter.format %}
-match_format = {{ filter.format }}
-{%- endif %}
-{%- endfor %}
-{%- for texture in slot_textures %}
-
-[ResourceTexture{{ texture.resource_name }}]
-filename = Textures/{{ texture.dds_export_name }}
-{%- endfor %}
-{%- endif %}
 
 {% if merged_object.shapekeys.vertex_count > 0 -%}
 ; Skinning: Shape Keys Override -------------------------
@@ -882,34 +614,58 @@ array = {{ 32 * merged_object.shapekeys.batches | length }}
 {{note("Stores a copy of full skeleton merged in previous frame")}}
 [ResourceMergedSkeleton]
 
-{{note("Stores merged skeleton consisting of bones from all components, allows to make VG weights global")}}
+{{note("Stores base merged skeleton, also used as initial state for every pool slot")}}
 [ResourceMergedSkeletonRW]
-{{note("Contains up to 256 bones (or up to 1024 with blend remaps)")}}
+{{note("Contains up to %d bones (16-bit blend indices support VG ids above 255)" | format(merged_bones_limit))}}
 type = RWBuffer
 format = R32G32B32A32_FLOAT
-{%- if merged_object.blend_remap_count == 0 %}
-{{note("256 bones, 3 elements per bone, 4 floats per element")}}
-array = 768
-{%- else %}
-{{note("1024 bones, 3 elements per bone, 4 floats per element")}}
-array = 3072
-{%- endif %}
+{{note("%d bones, 3 elements per bone, 4 floats per element" | format(merged_bones_limit))}}
+array = {{ merged_bones_limit * 3 }}
 
 {{note("Stores a copy of full extra skeleton merged in previous frame")}}
 [ResourceExtraMergedSkeleton]
 
 {{note("Stores additional merged skeleton used by some shaders like Anti Aliasing")}}
 [ResourceExtraMergedSkeletonRW]
-{{note("Contains up to 256 bones (or up to 1024 with blend remaps)")}}
+{{note("Contains up to %d bones (16-bit blend indices support VG ids above 255)" | format(merged_bones_limit))}}
 type = RWBuffer
 format = R32G32B32A32_FLOAT
-{%- if merged_object.blend_remap_count == 0 %}
-{{note("256 bones, 3 elements per bone, 4 floats per element")}}
-array = 768
-{%- else %}
-{{note("1024 bones, 3 elements per bone, 4 floats per element")}}
-array = 3072
-{%- endif %}
+{{note("%d bones, 3 elements per bone, 4 floats per element" | format(merged_bones_limit))}}
+array = {{ merged_bones_limit * 3 }}
+
+{{note("Pool of merged skeleton buffers, one slot per instance")}}
+[PoolMergedSkeleton]
+pool_size = {{ cfg.mod_merged_instance_count }}
+pool_index_type = fifo
+pool_lazy_initialization = 0
+
+[PoolExtraMergedSkeleton]
+pool_size = {{ cfg.mod_merged_instance_count }}
+pool_index_type = fifo
+pool_lazy_initialization = 0
+
+{{note("Pool of merged skeleton RW buffers, one slot per instance")}}
+{{note("The resource properties below act as the template for slots auto-allocated by `pool_allocate_slot_on_missing`")}}
+[PoolMergedSkeletonRW]
+pool_size = {{ cfg.mod_merged_instance_count }}
+pool_index_type = fifo
+pool_lazy_initialization = 0
+pool_allocate_slot_on_missing = 1
+type = RWBuffer
+format = R32G32B32A32_FLOAT
+array = {{ merged_bones_limit * 3 }}
+bind_flags = shader_resource unordered_access
+
+{{note("Pool of extra merged skeleton RW buffers, one slot per instance")}}
+[PoolExtraMergedSkeletonRW]
+pool_size = {{ cfg.mod_merged_instance_count }}
+pool_index_type = fifo
+pool_lazy_initialization = 0
+pool_allocate_slot_on_missing = 1
+type = RWBuffer
+format = R32G32B32A32_FLOAT
+array = {{ merged_bones_limit * 3 }}
+bind_flags = shader_resource unordered_access
 
 ; Resources: Buffers -------------------------
 
@@ -918,7 +674,11 @@ array = 3072
 
 {%- for buffer_name, buffer in buffers.items() %}
 
+{%- if buffer_name == 'Blend_R16' %}
+[ResourceBlendBuffer_R16]
+{%- else %}
 [Resource{{ buffer_name }}Buffer]
+{%- endif %}
 type = Buffer
 format = {{ buffer.layout.semantics[0].get_format() }}
 {{note("Skip `stride` for blend remap buffers (since CS cannot fully address Buffer's with stride)")}}
@@ -926,17 +686,6 @@ format = {{ buffer.layout.semantics[0].get_format() }}
 stride = {{ buffer.layout.stride }}
 {%- endif %}
 filename = Meshes/{{ buffer_name }}.buf
-
-{%- if buffer_name == "Blend" %}
-{%- if merged_object.blend_remap_count > 0 %}
-
-{{note("Additional 'view' for Blend.buf but without `stride` specified (since CS cannot fully address Buffer's with stride)")}}
-[ResourceBlendBufferNoStride]
-type = Buffer
-format = {{ buffer.layout.semantics[0].get_format() }}
-filename = Meshes/{{ buffer_name }}.buf
-{%- endif %}
-{%- endif %}
 
 {%- endfor %}
 
