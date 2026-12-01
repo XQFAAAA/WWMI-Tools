@@ -152,6 +152,14 @@ class WWMI_TOOLS_PT_SIDEBAR(bpy.types.Panel):
             row.enabled = cfg.mod_skeleton_type == 'MERGED_INSTANCE'
             row.prop(cfg, 'mod_merged_instance_count')
 
+            # Bone copy module is only supported by Merged Instance skeleton
+            row = box.row()
+            row.enabled = cfg.mod_skeleton_type == 'MERGED_INSTANCE'
+            row.prop(cfg, 'use_bone_copy')
+            if cfg.use_bone_copy and cfg.mod_skeleton_type == 'MERGED_INSTANCE':
+                row = add_row_with_error_handler(box, cfg, ('bone_copy_armature', 'use_bone_copy'))
+                row.prop(cfg, 'bone_copy_armature')
+
             box.row().prop(cfg, 'tangent_source')
 
         if not cfg.partial_export:

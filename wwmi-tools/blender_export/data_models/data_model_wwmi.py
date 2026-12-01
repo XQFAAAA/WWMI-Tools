@@ -82,6 +82,7 @@ class DataModelWWMI(DataModel):
             mesh_rotation: Tuple[float] = (0.0, 0.0, 0.0),
             object_index_layout: Optional[List[int]] = None,
             build_blend_r16: bool = False,
+            vertex_group_map: Optional[Dict[int, int]] = None,
             tangent_uv_layer: Optional[str] = None,
         ) -> Tuple[Dict[str, NumpyBuffer], int, Optional[List[int]]]:
 
@@ -136,8 +137,16 @@ class DataModelWWMI(DataModel):
             blend_buffer = buffers.pop('Blend', None)
             if vg_ids_buffer is None or blend_buffer is None:
                 raise ValueError('Blend_R16 buffer requires `Blend` and 16-bit VG ids buffers to be generated!')
+            vg_ids = vg_ids_buffer.get_field(vg_ids_buffer.layout.semantics[0].get_name())
+            if vertex_group_map:
+                # Bone index of an extra bone is defined by its name and can differ from its VG id
+                lookup = numpy.arange(int(vg_ids.max()) + 1, dtype=numpy.uint16)
+                for vg_id, bone_index in vertex_group_map.items():
+                    if vg_id < lookup.size:
+                        lookup[vg_id] = bone_index
+                vg_ids = lookup[vg_ids]
             buffers['Blend_R16'] = self.build_blend_r16_buffer(
-                vg_ids_buffer.get_field(vg_ids_buffer.layout.semantics[0].get_name()),
+                vg_ids,
                 blend_buffer,
             )
 

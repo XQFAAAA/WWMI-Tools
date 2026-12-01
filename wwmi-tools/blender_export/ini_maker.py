@@ -21,6 +21,7 @@ from ..migoto_io.data_model.byte_buffer import NumpyBuffer
 from ..extract_frame_data.metadata_format import ExtractedObject
 
 from .object_merger import MergedObject, SkeletonType
+from .bone_copy import BoneCopyData
 from .metadata_collector import Version, ModInfo
 from .texture_collector import Texture
 from .text_formatter import TextFormatter
@@ -52,6 +53,7 @@ class IniMaker:
     dhash_ng: dict = None
     slot_groups: dict = None
     menu_switches: list = field(default_factory=list)
+    bone_copy: Optional[BoneCopyData] = None
     formatter: TextFormatter = TextFormatter()
     # Generated
     namespace: str = field(init=False)
@@ -116,7 +118,13 @@ class IniMaker:
     @staticmethod
     def get_default_template(context, cfg, remove_code_comments = False):
 
-        default_templates_path = Path(os.path.realpath(__file__)).parent.parent / 'templates'
+        texture_mode_folders = {
+            'DHASH': 'dHash',
+            'SLOT': 'SlotNG',
+            'HASH_NG': 'HashNG',
+            'DHASH_NG': 'dHashNG',
+        }
+        default_templates_path = Path(os.path.realpath(__file__)).parent.parent / 'templates' / texture_mode_folders[cfg.texture_mode]
 
         if cfg.mod_skeleton_type == 'MERGED':
             default_template_path = default_templates_path / 'merged.ini.j2'
@@ -257,7 +265,7 @@ class IniMaker:
             return False
 
     def build_list_gui_ini(self, header_height=102, footer_height=60, footer_link_height=0, button_height=75):
-        list_gui_template_path = Path(os.path.realpath(__file__)).parent.parent / 'templates' / 'list_gui.ini.j2'
+        list_gui_template_path = Path(os.path.realpath(__file__)).parent.parent / 'templates' / 'gui' / 'list_gui.ini.j2'
         with open(list_gui_template_path, 'r', encoding='utf-8') as f:
             template_string = f.read()
 
@@ -345,18 +353,19 @@ class IniMaker:
         res_folder.mkdir(parents=True, exist_ok=True)
 
         # Copy hlsl from templates
-        hlsl_src = Path(os.path.realpath(__file__)).parent.parent / 'templates' / 'draw_2d.hlsl'
+        gui_templates_dir = Path(os.path.realpath(__file__)).parent.parent / 'templates' / 'gui'
+        hlsl_src = gui_templates_dir / 'draw_2d.hlsl'
         hlsl_dst = res_folder / 'draw_2d.hlsl'
         shutil_mod.copy(hlsl_src, hlsl_dst)
         # Copy texture preview shader (draw_2d_textures.hlsl) from templates
-        tex_hlsl_src = Path(os.path.realpath(__file__)).parent.parent / 'templates' / 'draw_2d_textures.hlsl'
+        tex_hlsl_src = gui_templates_dir / 'draw_2d_textures.hlsl'
         tex_hlsl_dst = res_folder / 'draw_2d_textures.hlsl'
         if tex_hlsl_src.is_file():
             shutil_mod.copy(tex_hlsl_src, tex_hlsl_dst)
 
         # Copy left-side icon bar placeholder resources (Reload / Save)
         # from the templates folder (State1-3 are generated below; user may replace later)
-        templates_dir = Path(os.path.realpath(__file__)).parent.parent / 'templates'
+        templates_dir = gui_templates_dir
         for icon_name in ('Reload', 'Save'):
             icon_src = templates_dir / f'{icon_name}.png'
             if icon_src.is_file():

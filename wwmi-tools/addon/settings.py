@@ -219,6 +219,21 @@ class WWMI_Settings(bpy.types.PropertyGroup):
         max=16,
     ) # type: ignore
 
+    use_bone_copy: BoolProperty(
+        name="Bone Copy",
+        description="Add extra bones to the merged skeleton at runtime, so they can follow another bone's rotation or be displaced from their parent bone. Requires Merged Instance skeleton. Bone names must use the `<index>` or `<index> copy <source index>` format (i.e. `553 copy 67`)",
+        default=False,
+        update=lambda self, context: self.on_update_clear_error('use_bone_copy'),
+    ) # type: ignore
+
+    bone_copy_armature: PointerProperty(
+        name="Skeleton",
+        description="Armature that holds the exported skeleton. Bones with numeric names are exported to BonePosition/BoneParent, bones named `<index> copy <source index>` are also exported to BoneCopy",
+        type=bpy.types.Object,
+        poll=lambda self, obj: obj.type == 'ARMATURE',
+        update=lambda self, context: self.on_update_clear_error('bone_copy_armature'),
+    ) # type: ignore
+
     apply_all_modifiers: BoolProperty(
         name="Apply All Modifiers",
         description="Automatically apply all visible modifiers to temporary copies of each object",

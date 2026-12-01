@@ -24,6 +24,7 @@ from ..migoto_io.data_model.dxgi_format import DXGIFormatIndex
 from ..extract_frame_data.metadata_format import read_metadata, ExtractedObject
 
 from .object_merger import ObjectMerger, SkeletonType, MergedObject, MergedObjectShapeKeysBatch, TempObject
+from .bone_copy import BoneCopyData, build_bone_buffers
 from .tangent_uv_detector import detect_tangent_uv_layers
 from .metadata_collector import Version, ModInfo
 from .texture_collector import Texture, get_textures
@@ -60,6 +61,9 @@ data_models: Dict[str, DataModel] = {
 # Temporary UV layer holding each object's UV before join, used to
 # calculate per-object tangents (Tangent = Active UV / Object Sources modes)
 TANGENT_UV_LAYER_NAME = 'TANGENT_UV'
+
+# Compute shader that fills extra bones (bone copy / bone displacement) of the merged skeleton
+BONE_COPY_SHADER_PATH = Path(os.path.realpath(__file__)).parent.parent / 'templates' / 'skeleton' / 'BoneCopy.hlsl'
 
 
 class ObjectMergerWWMI(ObjectMerger):
@@ -597,6 +601,10 @@ class ModExporter:
     ini: IniMaker
     slot_textures: List[Dict] = None
     _slot_warnings: List[str] = None
+    # Extra bones (bone copy / bone displacement) exported from the skeleton object
+    bone_copy: Optional[BoneCopyData] = None
+    # VG id of an extra bone in the merged object -> bone index stored in its name
+    vertex_group_map: Dict[int, int] = {}
 
     def __init__(self, context, cfg, excluded_buffers: List[str]):
         self.context = context
@@ -618,6 +626,10 @@ class ModExporter:
         self.textures_path = self.mod_output_folder / 'Textures'
         self.textures_path.mkdir(parents=True, exist_ok=True)
         self.local_mod_logo_path = self.textures_path / 'Logo.dds'
+
+    @property
+    def bone_copy_enabled(self) -> bool:
+        return self.cfg.use_bone_copy and self.cfg.mod_skeleton_type == 'MERGED_INSTANCE'
 
     def export_mod(self):
     
@@ -703,6 +715,11 @@ class ModExporter:
             raise ConfigError('component_collection', f'Components collection is not specified!')
         if self.cfg.component_collection not in list(get_scene_collections()):
             raise ConfigError('component_collection', f'Collection "{self.cfg.component_collection.name}" is not a member of "Scene Collection"!')
+        if self.cfg.use_bone_copy:
+            if self.cfg.mod_skeleton_type != 'MERGED_INSTANCE':
+                raise ConfigError('use_bone_copy', '骨骼复制模块仅在 Merged Instance 骨架下生效！')
+            if self.cfg.bone_copy_armature is None:
+                raise ConfigError('bone_copy_armature', '骨骼复制模块需要选定一个骨架对象！')
 
     @staticmethod
     def _merge_shader_texture_usage(dicts):
@@ -805,10 +822,12 @@ class ModExporter:
             add_missing_vertex_groups=self.cfg.add_missing_vertex_groups,
             tangent_uv_layer=TANGENT_UV_LAYER_NAME if self.cfg.tangent_source in ('ACTIVE_UV', 'OBJECT_SOURCES') else None,
             tangent_uv_map=self.tangent_uv_map,
+            keep_extra_bone_vertex_groups=self.bone_copy_enabled,
             texture_mode=self.cfg.texture_mode,
             shader_texture_usage=shader_texture_usage,
         )
         self.merged_object = object_merger.merged_object
+        self.vertex_group_map = object_merger.vertex_group_map
 
         # Collect slot_textures and slot_warnings from object_merger
         if not self.cfg.partial_export and self.cfg.texture_mode in ('SLOT', 'HASH_NG', 'DHASH_NG'):
@@ -857,12 +876,21 @@ class ModExporter:
             mesh_rotation=(0, 0, 180),
             object_index_layout=index_layout,
             build_blend_r16=self.cfg.mod_skeleton_type == 'MERGED_INSTANCE',
+            vertex_group_map=self.vertex_group_map if self.bone_copy_enabled else None,
             tangent_uv_layer=(TANGENT_UV_LAYER_NAME
                               if self.cfg.tangent_source in ('ACTIVE_UV', 'OBJECT_SOURCES')
                               else 'TEXCOORD.xy'),
         )
 
         self.merged_object.vertex_count = vertex_count
+
+        if self.bone_copy_enabled:
+            bone_buffers, self.bone_copy = build_bone_buffers(
+                extracted_object=self.extracted_object,
+                armature=self.cfg.bone_copy_armature,
+                mesh_scale=100,
+            )
+            self.buffers.update(bone_buffers)
 
         # Build shapekeys batches metadata
         shapekey_offsets = self.buffers.get('ShapeKeyOffset', None)
@@ -929,6 +957,7 @@ class ModExporter:
             dhash_ng=self.build_dhash_ng_data() if self.cfg.texture_mode == 'DHASH_NG' else None,
             slot_groups=self.build_slot_groups_data() if self.cfg.texture_mode == 'SLOT' else None,
             menu_switches=self._menu_switches,
+            bone_copy=self.bone_copy,
         )
 
         self.ini = ini_maker
@@ -970,6 +999,13 @@ class ModExporter:
             if self.cfg.write_ini:
                 self.ini.write(ini_path=self.mod_output_folder / 'mod.ini')
                 # self.ini.write(ini_path=self.mod_output_folder / 'mod_old.ini', ini_string=self.ini.build_old())
+
+            # Write BoneCopy compute shader used by the bone copy module
+            if self.bone_copy is not None:
+                shaders_path = self.mod_output_folder / 'Shaders'
+                shaders_path.mkdir(parents=True, exist_ok=True)
+                print('Writing BoneCopy.hlsl...')
+                shutil.copy(BONE_COPY_SHADER_PATH, shaders_path / 'BoneCopy.hlsl')
 
             # Write ListGUI
             if self.cfg.use_list_gui:

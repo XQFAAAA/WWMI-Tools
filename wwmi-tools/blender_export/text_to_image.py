@@ -79,7 +79,7 @@ def _wrap_text(text: str, font: ImageFont.FreeTypeFont, max_width: int, break_ch
 class Text2Image:
 
     # Fonts shipped with the addon, used to resolve bare font file names
-    BUNDLED_FONT_DIR = Path(os.path.realpath(__file__)).parent.parent / 'templates'
+    BUNDLED_FONT_DIR = Path(os.path.realpath(__file__)).parent.parent / 'templates' / 'gui'
 
     def __init__(
         self,
