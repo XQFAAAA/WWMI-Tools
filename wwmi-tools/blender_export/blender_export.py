@@ -974,7 +974,10 @@ class ModExporter:
 
         for buffer_name, buffer in self.buffers.items():
             print(f'Writing {buffer_name}.buf...')
-            with open(self.meshes_path / f'{buffer_name}.buf', 'wb') as f:
+            # Bone buffers of the bone copy module are grouped together with its compute shader
+            buffer_folder = self.meshes_path / 'Bones' if buffer_name.startswith('Bone') else self.meshes_path
+            buffer_folder.mkdir(parents=True, exist_ok=True)
+            with open(buffer_folder / f'{buffer_name}.buf', 'wb') as f:
                 f.write(buffer.get_bytes())
 
         if not self.cfg.partial_export:
@@ -1002,7 +1005,7 @@ class ModExporter:
 
             # Write BoneCopy compute shader used by the bone copy module
             if self.bone_copy is not None:
-                shaders_path = self.mod_output_folder / 'Shaders'
+                shaders_path = self.mod_output_folder / 'Shaders' / 'Bones'
                 shaders_path.mkdir(parents=True, exist_ok=True)
                 print('Writing BoneCopy.hlsl...')
                 shutil.copy(BONE_COPY_SHADER_PATH, shaders_path / 'BoneCopy.hlsl')

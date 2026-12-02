@@ -3,7 +3,8 @@
 // Runs on the pooled skeleton buffers right after WWMI SkeletonMerger has merged the bones of
 // the previous frame, and before those buffers are copied into the ones bound to vs-cb3/vs-cb4.
 //
-// Every bone of the merged skeleton is a global bone matrix stored as 3 float4 rows:
+// Every bone of the merged skeleton is a deformation matrix (`global * inverse bind`, identity at
+// bind pose) stored as 3 float4 rows:
 //     row0 = (m00, m01, m02, tx)
 //     row1 = (m10, m11, m12, ty)
 //     row2 = (m20, m21, m22, tz)
@@ -17,10 +18,9 @@
 // deformation around its own position, so the swing origin is moved while the swing amplitude stays
 // identical to the source chain (the bone chain is moved in edit mode, not in pose mode).
 //
-// Parent of an extra bone can be another extra bone (i.e. a copied bone chain attached to another
-// bone). BoneCopy.buf is split into blocks of `BlockSize` entries, every block holds one bone chain
-// sorted by the exporter so parents always come before their children: a thread processes one chain
-// sequentially, and different chains are processed by different threads
+// Entries of BoneCopy.buf are independent from each other, so every entry is processed by its own
+// thread. BoneParent.buf is exported but not used yet (parent-to-child ordering between threads can't
+// be guaranteed inside a single dispatch)
 
 Buffer<float3> BonePosition : register(t0);     // R32G32B32_FLOAT, offset from the copy source bone to this bone
 Buffer<uint> BoneParent : register(t1);         // R32_UINT, parent bone index per index, 0xFFFF = no parent
@@ -29,10 +29,8 @@ RWBuffer<float4> MergedSkeleton : register(u6);  // R32G32B32A32_FLOAT, 3 float4
 
 Texture1D<float4> IniParams : register(t120);
 
-// Number of bone chains in BoneCopy.buf
-#define BlockCount IniParams[1].x
-// Number of entries per bone chain block
-#define BlockSize IniParams[2].x
+// Number of entries in BoneCopy.buf
+#define EntryCount IniParams[1].x
 // Merged skeleton buffer holds 1024 bones
 #define BoneIndexLimit 1024
 
@@ -60,51 +58,42 @@ void StoreBone(uint bone_index, float3x3 rotation, float3 translation)
 [numthreads(64, 1, 1)]
 void main(uint3 thread_id : SV_DispatchThreadID)
 {
-    // Every thread processes one bone chain of `BlockSize` entries. A compute shader can't order
-    // threads within a dispatch, but bones of one chain are ordered parent first by the exporter,
-    // and chains are independent from each other, so they can be processed in parallel
-    uint block_id = thread_id.x;
-    if (block_id >= (uint)BlockCount)
+    // Every entry of BoneCopy.buf is an independent bone, so one thread per entry is enough
+    uint entry_id = thread_id.x;
+    if (entry_id >= (uint)EntryCount)
     {
         return;
     }
 
-    uint block_base = block_id * (uint)BlockSize;
-    for (uint offset = 0; offset < (uint)BlockSize; offset++)
+    uint packed_entry = BoneCopy[entry_id];
+    uint bone_index = packed_entry & 0xFFFF;
+    uint source_index = packed_entry >> 16;
+    if (bone_index >= BoneIndexLimit)
     {
-        uint packed_entry = BoneCopy[block_base + offset];
-        uint bone_index = packed_entry & 0xFFFF;
-        uint source_index = packed_entry >> 16;
-        if (bone_index >= BoneIndexLimit)
-        {
-            continue;
-        }
-
-        float3x3 rotation = Identity3x3;
-        float3 translation = float3(0, 0, 0);
-
-        if (source_index < BoneIndexLimit)
-        {
-            // The bone repeats the deformation of its copy source around its own position (moving the
-            // bone in edit mode in Blender terms), so the swing origin is moved while the swing
-            // amplitude stays exactly the same as the source chain
-            LoadBone(source_index, rotation, translation);
-            float3 offset = BonePosition[bone_index];
-            translation += offset - mul(rotation, offset);
-        }
-        else
-        {
-            // No copy source: the bone just repeats the deformation of its parent
-            uint parent_index = BoneParent[bone_index];
-            if (parent_index < BoneIndexLimit)
-            {
-                LoadBone(parent_index, rotation, translation);
-            }
-        }
-
-        StoreBone(bone_index, rotation, translation);
-
-        // Make the store visible to the next iterations, which can read this bone as their parent
-        DeviceMemoryBarrier();
+        return;
     }
+
+    float3x3 rotation = Identity3x3;
+    float3 translation = float3(0, 0, 0);
+
+    if (source_index < BoneIndexLimit)
+    {
+        // The bone repeats the deformation of its copy source around its own position (moving the
+        // bone in edit mode in Blender terms), so the swing origin is moved while the swing
+        // amplitude stays exactly the same as the source chain
+        LoadBone(source_index, rotation, translation);
+        float3 offset = BonePosition[bone_index];
+        translation += offset - mul(rotation, offset);
+    }
+    else
+    {
+        // No copy source: the bone just repeats the deformation of its parent
+        uint parent_index = BoneParent[bone_index];
+        if (parent_index < BoneIndexLimit)
+        {
+            LoadBone(parent_index, rotation, translation);
+        }
+    }
+
+    StoreBone(bone_index, rotation, translation);
 }

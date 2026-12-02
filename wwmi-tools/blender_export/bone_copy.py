@@ -49,9 +49,6 @@ class BoneCopyEntry:
 class BoneCopyData:
     original_bone_count: int = 0
     entries: List[BoneCopyEntry] = field(default_factory=list)
-    # BoneCopy.buf is split into blocks of `block_size` entries, every block holds one bone chain
-    block_size: int = 0
-    block_count: int = 0
 
     @property
     def count(self) -> int:
@@ -135,45 +132,6 @@ def collect_bones(armature, original_bone_count: int) -> Dict[int, BoneCopyEntry
     return bones
 
 
-def sort_entries_by_parent(entries: List[BoneCopyEntry]) -> List[BoneCopyEntry]:
-    """Orders extra bones so a bone is always listed after its parent."""
-    entries_by_index = {entry.index: entry for entry in entries}
-    depths: Dict[int, int] = {}
-
-    def get_depth(entry: BoneCopyEntry) -> int:
-        if entry.index in depths:
-            return depths[entry.index]
-        parent = entries_by_index.get(entry.parent)
-        depth = 0 if parent is None else get_depth(parent) + 1
-        depths[entry.index] = depth
-        return depth
-
-    return sorted(entries, key=get_depth)
-
-
-def group_entries_by_chain(entries: List[BoneCopyEntry]) -> List[List[BoneCopyEntry]]:
-    """Groups extra bones into bone chains, members of a chain are ordered parent first.
-
-    Chains are the maximal sets of bones connected by the parent relation (a copied bone can be
-    parented to another extra bone). Compute shader has no way to order threads within a dispatch,
-    but chains are independent from each other, so every chain can be processed by its own thread.
-    """
-    entries_by_index = {entry.index: entry for entry in entries}
-    chains: Dict[int, List[BoneCopyEntry]] = {}
-
-    for entry in entries:
-        root = entry
-        while root.parent in entries_by_index:
-            root = entries_by_index[root.parent]
-        chains.setdefault(root.index, []).append(entry)
-
-    return [sort_entries_by_parent(chain) for chain in chains.values()]
-
-
-def get_next_power_of_two(value: int) -> int:
-    return 1 << (value - 1).bit_length()
-
-
 def get_bone_offset(armature, bone, source_bone, mesh_scale: float) -> numpy.ndarray:
     """Offset from the copy source bone head to the bone head, in the units of the exported mesh.
 
@@ -200,15 +158,10 @@ def build_bone_buffers(
 
     BonePosition (R32G32B32_FLOAT): offset from the copy source bone head to the bone head, indexed
                                     by bone index, used to conjugate the source deformation.
-    BoneParent   (R32_UINT):        index of the bone that provides the local space of a bone without
-                                    a copy source (it repeats the parent deformation). Unlike the
-                                    original skeleton it can point to another extra bone, so extra bones
-                                    of a copied chain are computed in parent-to-child order.
-                                    0xFFFF for non-indexed root bones.
-    BoneCopy     (R16G16_UINT):     `(index, copy source)` pairs of the extra bones, 0xFFFF for no source.
-                                    Split into blocks of `block_size` (power of two, not less than the
-                                    longest chain), every block holds one bone chain ordered so that a
-                                    bone is always listed after its parent, unused entries are 0xFFFF.
+    BoneParent   (R32_UINT):        index of the bone parent, 0xFFFF for non-indexed root bones.
+                                    Exported but not used yet, since entries of BoneCopy are independent.
+    BoneCopy     (R16G16_UINT):     `(index, copy source)` pairs of the extra bones, 0xFFFF for no source,
+                                    one entry per thread in the shader.
 
     Only the extra bones (index beyond the original skeleton range) are listed in BoneCopy, since
     the original ones are already merged by the game's SkeletonMerger.
@@ -234,19 +187,10 @@ def build_bone_buffers(
                           f'骨架 `{armature.name}` 中找不到索引大于等于 {original_bone_count} 的额外骨骼\n'
                           f'额外骨骼名称格式为 `553 copy 67`（复制 67 号骨骼的运动）或 `553`（仅位移）')
 
-    # Every bone chain is stored in its own block, members of a chain are ordered parent first
-    chains = group_entries_by_chain(entries)
-    block_size = get_next_power_of_two(max([len(chain) for chain in chains]))
-    block_count = len(chains)
-
-    # Padding entries are marked with non existing bone index and are skipped by the shader
-    copy_data = numpy.full((block_count * block_size,), 0xFFFFFFFF, dtype=numpy.uint32)
-    for block_id, chain in enumerate(chains):
-        for offset, entry in enumerate(chain):
-            source = NO_BONE if entry.source is None else entry.source
-            copy_data[block_id * block_size + offset] = (entry.index & 0xFFFF) | ((source & 0xFFFF) << 16)
-
-    entries = [entry for chain in chains for entry in chain]
+    copy_data = numpy.full((len(entries),), 0xFFFFFFFF, dtype=numpy.uint32)
+    for entry_id, entry in enumerate(entries):
+        source = NO_BONE if entry.source is None else entry.source
+        copy_data[entry_id] = (entry.index & 0xFFFF) | ((source & 0xFFFF) << 16)
 
     position_buffer = NumpyBuffer(BufferLayout([
         BufferSemantic(AbstractSemantic(Semantic.RawData, 0), DXGIFormat.R32G32B32_FLOAT),
@@ -269,8 +213,6 @@ def build_bone_buffers(
         'BoneCopy': copy_buffer,
     }
 
-    print(f'Bone copy module: {len(entries)} extra bone(s) on top of {original_bone_count} original bone(s), '
-          f'{block_count} chain(s) in blocks of {block_size}')
+    print(f'Bone copy module: {len(entries)} extra bone(s) on top of {original_bone_count} original bone(s)')
 
-    return buffers, BoneCopyData(original_bone_count=original_bone_count, entries=entries,
-                                 block_size=block_size, block_count=block_count)
+    return buffers, BoneCopyData(original_bone_count=original_bone_count, entries=entries)
