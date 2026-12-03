@@ -24,7 +24,7 @@
 
 Buffer<float3> BonePosition : register(t0);     // R32G32B32_FLOAT, offset from the copy source bone to this bone
 Buffer<uint> BoneParent : register(t1);         // R32_UINT, parent bone index per index, 0xFFFF = no parent
-Buffer<uint> BoneCopy : register(t2);           // R16G16_UINT, low = index, high = copy source, 0xFFFF = no source
+Buffer<uint> BoneCopy : register(t2);           // R32_UINT, low 16 bits = index, high 16 bits = copy source
 RWBuffer<float4> MergedSkeleton : register(u6);  // R32G32B32A32_FLOAT, 3 float4 per bone
 
 Texture1D<float4> IniParams : register(t120);

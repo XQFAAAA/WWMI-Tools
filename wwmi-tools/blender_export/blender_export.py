@@ -629,7 +629,7 @@ class ModExporter:
 
     @property
     def bone_copy_enabled(self) -> bool:
-        return self.cfg.use_bone_copy and self.cfg.mod_skeleton_type == 'MERGED_INSTANCE'
+        return self.cfg.bone_copy_armature is not None and self.cfg.mod_skeleton_type == 'MERGED_INSTANCE'
 
     def export_mod(self):
     
@@ -715,11 +715,8 @@ class ModExporter:
             raise ConfigError('component_collection', f'Components collection is not specified!')
         if self.cfg.component_collection not in list(get_scene_collections()):
             raise ConfigError('component_collection', f'Collection "{self.cfg.component_collection.name}" is not a member of "Scene Collection"!')
-        if self.cfg.use_bone_copy:
-            if self.cfg.mod_skeleton_type != 'MERGED_INSTANCE':
-                raise ConfigError('use_bone_copy', '骨骼复制模块仅在 Merged Instance 骨架下生效！')
-            if self.cfg.bone_copy_armature is None:
-                raise ConfigError('bone_copy_armature', '骨骼复制模块需要选定一个骨架对象！')
+        if self.cfg.bone_copy_armature is not None and self.cfg.mod_skeleton_type != 'MERGED_INSTANCE':
+            raise ConfigError('bone_copy_armature', '骨骼复制模块仅在 Merged Instance 骨架下生效！')
 
     @staticmethod
     def _merge_shader_texture_usage(dicts):

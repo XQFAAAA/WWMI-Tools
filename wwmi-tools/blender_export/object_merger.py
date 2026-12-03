@@ -92,7 +92,7 @@ def is_extra_bone_vertex_group(vg, total_vg_count: int) -> bool:
 def verify_extra_bone_vertex_group(obj, vg, index: int, total_vg_count: int):
     """Extra bones are addressed by the bone index stored in the VG name, so it must be in range."""
     if index < total_vg_count:
-        raise ConfigError('use_bone_copy',
+        raise ConfigError('bone_copy_armature',
                           f'`{obj.name}` 中的顶点组 `{vg.name}` 使用了原骨架范围内的索引\n'
                           f'复制/位移骨骼的索引必须大于等于 {total_vg_count}')
 
