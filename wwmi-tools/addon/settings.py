@@ -238,7 +238,7 @@ class WWMI_Settings(bpy.types.PropertyGroup):
         description="用于计算切线的 UV 层",
         items=[
             ('DEFAULT', 'Default', '从 TEXCOORD.xy 生成切线'),
-            ('ACTIVE_UV', 'Active UV', '合并前逐物体将各自的活动 UV 层复制到临时层，再按临时层生成切线'),
+            ('ACTIVE_UV', 'Active UV', '合并前逐物体按各自的活动 UV 层生成切线并烘焙到网格属性，不新增 UV 层'),
             ('OBJECT_SOURCES', 'Object Sources', '逐个 Component 校验原始 VB 中的切线数据，反推其使用的 UV 层；结果按 Object Sources 缓存'),
         ],
         default='OBJECT_SOURCES',

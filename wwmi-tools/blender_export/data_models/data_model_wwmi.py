@@ -234,6 +234,10 @@ class DataModelWWMI(DataModel):
             shapekey_id = int(match[0])
             shapekey_ids[shapekey_id] = shapekey.name
 
+        if len(shapekey_ids) == 0:
+            print(f'No shapekeys matched naming pattern, skipped shapekeys fetching!')
+            return {}
+
         shapekeys = self.data_extractor.get_shapekey_data(obj, names_filter=list(shapekey_ids.values()), deduct_basis=True)
 
         max_key_id = max(shapekey_ids.keys())

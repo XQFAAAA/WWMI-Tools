@@ -172,6 +172,44 @@ def copy_uv_layer(mesh: bpy.types.Mesh, src_uv_layer_name: str, dst_uv_layer_nam
     dst_uv_layer.data.foreach_set('uv', data)
 
 
+# Corner attributes that store per-object tangents baked before joining.
+# Attributes are used instead of a dedicated UV layer because a mesh is limited to 8 UV layers.
+TANGENT_ATTRIBUTE_NAME = 'WWMI_TANGENT'
+BITANGENT_SIGN_ATTRIBUTE_NAME = 'WWMI_BITANGENT_SIGN'
+
+
+def bake_tangent_data(mesh: bpy.types.Mesh, uv_layer_name: str | None = None):
+    """Calculate loop tangents from the given UV layer and store them as corner attributes.
+
+    Each object can be calculated from its own UV layer, and the attributes survive joining,
+    so the exporter gets per-object tangents without allocating an extra UV layer.
+    """
+    if len(mesh.polygons) == 0:
+        return
+
+    uv_layer = mesh.uv_layers.get(uv_layer_name, None) if uv_layer_name else mesh.uv_layers.active
+    if uv_layer is None:
+        # Requested UV layer is missing, fall back to the active one
+        uv_layer = mesh.uv_layers.active
+
+    tangents = numpy.zeros((len(mesh.loops), 3), dtype=numpy.float32)
+    bitangent_signs = numpy.zeros(len(mesh.loops), dtype=numpy.float32)
+    if uv_layer is not None:
+        mesh.calc_tangents(uvmap=uv_layer.name)
+        mesh.loops.foreach_get('tangent', tangents.ravel())
+        mesh.loops.foreach_get('bitangent_sign', bitangent_signs)
+
+    tangent_attribute = mesh.attributes.get(TANGENT_ATTRIBUTE_NAME, None)
+    if tangent_attribute is None:
+        tangent_attribute = mesh.attributes.new(TANGENT_ATTRIBUTE_NAME, 'FLOAT_VECTOR', 'CORNER')
+    tangent_attribute.data.foreach_set('vector', tangents.ravel())
+
+    bitangent_sign_attribute = mesh.attributes.get(BITANGENT_SIGN_ATTRIBUTE_NAME, None)
+    if bitangent_sign_attribute is None:
+        bitangent_sign_attribute = mesh.attributes.new(BITANGENT_SIGN_ATTRIBUTE_NAME, 'FLOAT', 'CORNER')
+    bitangent_sign_attribute.data.foreach_set('value', bitangent_signs)
+
+
 def collect_vertices(meshes: list[bpy.types.Mesh]) -> dict:
     """
     Collect vertex coordinates from a list of meshes.

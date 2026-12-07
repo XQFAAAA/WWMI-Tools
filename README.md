@@ -140,7 +140,7 @@ Component 0 → vs_hash → ps_hash → ps-tN → {filename, hash, dhash, format
 | 选项 | 说明 |
 | --- | --- |
 | `Default` | 从 `TEXCOORD.xy` 生成切线（上游行为） |
-| `Active UV` | 合并前逐物体把各自的活动 UV 复制到临时层，再按临时层生成切线 |
+| `Active UV` | 合并前逐物体按各自的活动 UV 层生成切线并烘焙到网格属性，再随合并带入，不新增 UV 层 |
 | `Object Sources` | 逐个 Component 读取原始 VB 的切线，反推其使用的 UV 层，再按该层计算 |
 
 `Object Sources` 的结果按 Object Sources 目录缓存；切换来源后如果模型切线异常，优先检查该选项。

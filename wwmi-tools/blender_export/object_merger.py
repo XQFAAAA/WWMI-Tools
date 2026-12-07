@@ -11,7 +11,7 @@ from ..addon.exceptions import ConfigError
 from ..migoto_io.blender_interface.collections import *
 from ..migoto_io.blender_interface.objects import *
 
-from ..migoto_io.blender_tools.meshes import create_uv_layer, copy_uv_layer
+from ..migoto_io.blender_tools.meshes import bake_tangent_data
 from ..migoto_io.blender_tools.modifiers import apply_modifiers_for_object_with_shape_keys
 from ..migoto_io.blender_tools.vertex_groups import fill_gaps_in_vertex_groups
 
@@ -114,11 +114,11 @@ class ObjectMerger:
     # If enabled, direct child collections of the Components collection define components
     # (id is the first number in the collection name), everything else is matched by object name
     component_from_collections: bool = False
-    # Name of the temporary UV layer that holds each object's active UV before join
-    # (used to calculate per-object tangents on the merged mesh)
-    tangent_uv_layer: Optional[str] = None
-    # Optional per-component UV layer name to bake into `tangent_uv_layer` instead of
-    # the object's active UV ({component_id: uv_layer_name})
+    # If enabled, per-object tangents are calculated from the chosen UV layer and baked
+    # into mesh corner attributes before join (no extra UV layer is created)
+    bake_tangent_data: bool = False
+    # Optional per-component UV layer name to calculate tangents from when `bake_tangent_data`
+    # is enabled ({component_id: uv_layer_name})
     tangent_uv_map: Optional[Dict[int, str]] = None
     # If enabled, vertex groups of the extra bones (i.e. `553 copy 67`) are kept in the merged
     # object instead of being discarded, so their weights reference the indices filled by the
@@ -142,7 +142,7 @@ class ObjectMerger:
                 self.fill_missing_temp_objects_data()
             self.finalize_temp_objects_data()
             self.finalize_temp_objects_stats()
-            self.prepare_tangent_uv_layer()
+            self.prepare_tangent_data()
             self.pre_join_objects()
             self.build_merged_object()
         except Exception as e:
@@ -361,34 +361,24 @@ class ObjectMerger:
             for temp_object in component.objects:
                 remove_mesh(temp_object.object.data)
 
-    def prepare_tangent_uv_layer(self):
-        """Copy the chosen UV layer of each TEMP object into a shared temporary UV layer.
+    def prepare_tangent_data(self):
+        """Calculate tangents of each TEMP object from its own UV layer before joining.
 
-        After join there is only one mesh and one set of UV layers, so per-object
-        tangent bases (each object calculated from its own UV) can only be
-        preserved by baking the chosen UVs into a common layer before joining.
+        After join there is only one mesh and one set of UV layers, so per-object tangent
+        bases (each object calculated from its own UV) can only be preserved by calculating
+        them before joining. The result is stored in mesh corner attributes, which survive
+        joining and don't consume one of the 8 UV layer slots.
         The source UV layer is taken from `tangent_uv_map` by component id when
         provided, otherwise the object's active UV is used.
         """
-        if not self.tangent_uv_layer:
+        if not self.bake_tangent_data:
             return
         for component_id, component in enumerate(self.components):
             source_uv_name = None
             if self.tangent_uv_map is not None:
                 source_uv_name = self.tangent_uv_map.get(component_id, 'TEXCOORD.xy')
             for temp_object in component.objects:
-                mesh = temp_object.object.data
-                # Meshes without faces have no loops, and uv_layers.new() returns None for them
-                if len(mesh.polygons) == 0:
-                    continue
-                source_uv = mesh.uv_layers.get(source_uv_name, None) if source_uv_name else mesh.uv_layers.active
-                if source_uv is None:
-                    # Requested UV layer is missing, fall back to the active one
-                    source_uv = mesh.uv_layers.active
-                if source_uv is None:
-                    create_uv_layer(mesh, self.tangent_uv_layer)
-                elif source_uv.name != self.tangent_uv_layer:
-                    copy_uv_layer(mesh, source_uv.name, self.tangent_uv_layer)
+                bake_tangent_data(temp_object.object.data, source_uv_name)
 
     def pre_join_objects(self):
         """Hook called before joining TEMP objects. Override in subclasses to collect per-object data."""

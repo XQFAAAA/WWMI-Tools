@@ -58,10 +58,6 @@ data_models: Dict[str, DataModel] = {
     'WWMI': DataModelWWMI(),
 }
 
-# Temporary UV layer holding each object's UV before join, used to
-# calculate per-object tangents (Tangent = Active UV / Object Sources modes)
-TANGENT_UV_LAYER_NAME = 'TANGENT_UV'
-
 # Compute shader that fills extra bones (bone copy / bone displacement) of the merged skeleton
 BONE_COPY_SHADER_PATH = Path(os.path.realpath(__file__)).parent.parent / 'templates' / 'skeleton' / 'BoneCopy.hlsl'
 
@@ -817,7 +813,7 @@ class ModExporter:
             skeleton_type=SkeletonType.Merged if self.cfg.mod_skeleton_type in ('MERGED', 'MERGED_INSTANCE') else SkeletonType.PerComponent,
             fill_missing_mesh_data=self.cfg.fill_missing_mesh_data,
             add_missing_vertex_groups=self.cfg.add_missing_vertex_groups,
-            tangent_uv_layer=TANGENT_UV_LAYER_NAME if self.cfg.tangent_source in ('ACTIVE_UV', 'OBJECT_SOURCES') else None,
+            bake_tangent_data=self.cfg.tangent_source in ('ACTIVE_UV', 'OBJECT_SOURCES'),
             tangent_uv_map=self.tangent_uv_map,
             keep_extra_bone_vertex_groups=self.bone_copy_enabled,
             texture_mode=self.cfg.texture_mode,
@@ -874,9 +870,9 @@ class ModExporter:
             object_index_layout=index_layout,
             build_blend_r16=self.cfg.mod_skeleton_type == 'MERGED_INSTANCE',
             vertex_group_map=self.vertex_group_map if self.bone_copy_enabled else None,
-            tangent_uv_layer=(TANGENT_UV_LAYER_NAME
-                              if self.cfg.tangent_source in ('ACTIVE_UV', 'OBJECT_SOURCES')
-                              else 'TEXCOORD.xy'),
+            tangent_uv_layer=('TEXCOORD.xy'
+                              if self.cfg.tangent_source == 'DEFAULT'
+                              else None),
         )
 
         self.merged_object.vertex_count = vertex_count

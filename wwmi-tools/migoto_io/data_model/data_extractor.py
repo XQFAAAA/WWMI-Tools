@@ -9,6 +9,7 @@ from operator import attrgetter, itemgetter
 
 from .byte_buffer import AbstractSemantic, Semantic, BufferSemantic, NumpyBuffer, BufferLayout
 from .dxgi_format import DXGIFormat, DXGIType
+from ..blender_tools.meshes import TANGENT_ATTRIBUTE_NAME, BITANGENT_SIGN_ATTRIBUTE_NAME
 
 
 class BlenderDataExtractor:
@@ -158,11 +159,16 @@ class BlenderDataExtractor:
             if buffer_semantic.abstract.enum in self.blender_loop_semantics:
                 layout.add_element(buffer_semantic)
 
-        # Calculate data for Semantic.Tangent
+        # Calculate data for Semantic.Tangent unconditionally; tangents baked before joining
+        # (calculated per object from a specific UV layer) are used as the data source below
         if tangent_uv_layer and mesh.uv_layers.get(tangent_uv_layer, None) is not None:
             mesh.calc_tangents(uvmap=tangent_uv_layer)
-        else:
+        elif len(mesh.uv_layers) > 0:
+            # calc_tangents raises an error for meshes without any UV layer
             mesh.calc_tangents()
+
+        tangent_attribute = mesh.attributes.get(TANGENT_ATTRIBUTE_NAME, None)
+        bitangent_sign_attribute = mesh.attributes.get(BITANGENT_SIGN_ATTRIBUTE_NAME, None)
 
         # Initialize loop data storage
         size = len(mesh.loops)
@@ -178,9 +184,15 @@ class BlenderDataExtractor:
             elif semantic == Semantic.Normal:
                 data = self.fetch_data(mesh.loops, 'normal', numpy_type, size)
             elif semantic == Semantic.Tangent:
-                data = self.fetch_data(mesh.loops, 'tangent', numpy_type, size)
+                if tangent_attribute is not None:
+                    data = self.fetch_data(tangent_attribute.data, 'vector', numpy_type, size)
+                else:
+                    data = self.fetch_data(mesh.loops, 'tangent', numpy_type, size)
             elif semantic == Semantic.BitangentSign:
-                data = self.fetch_data(mesh.loops, 'bitangent_sign', numpy_type, size)
+                if bitangent_sign_attribute is not None:
+                    data = self.fetch_data(bitangent_sign_attribute.data, 'value', numpy_type, size)
+                else:
+                    data = self.fetch_data(mesh.loops, 'bitangent_sign', numpy_type, size)
             elif semantic == Semantic.Color:
                 if hasattr(mesh, 'vertex_colors') and semantic_name in mesh.vertex_colors:
                     # Legacy projects support
