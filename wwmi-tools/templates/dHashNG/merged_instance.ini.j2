@@ -435,7 +435,7 @@ if $mod_enabled
         {%- if is_dhash_ng %}
         {{note("Do by-slot resource overrides")}}
         run = CommandListOverrideSharedResources
-        {{note("Snapshot current textures once; each group re-binds by content dhash and restores after drawing")}}
+        {{note("Snapshot current textures once; each group re-binds by content dhash")}}
         run = SnapshotInitialTextures
         {%- for group in dhash_ng.draw_groups[component_index] %}
         {%- for tex in group.textures %}
@@ -451,9 +451,9 @@ if $mod_enabled
 		drawindexed = {{ obj.index_count }}, {{ obj.index_offset }}, 0
         {%- endif %}
         {%- endfor %}
-        {{note("Restore snapshot textures so the next group matches on original content")}}
-        run = RestoreInitialTextures
         {%- endfor %}
+        {{note("Restore snapshot textures after all groups are drawn")}}
+        run = RestoreInitialTextures
         {%- else %}
         {{note("Trigger by-hash resource overrides")}}
         run = CommandListTriggerResourceOverrides
