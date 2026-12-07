@@ -217,14 +217,35 @@ def normalize_all_weights(context, obj):
         bpy.ops.object.vertex_group_normalize_all()
 
 
+CUSTOM_NORMALS_ATTRIBUTE_NAME = 'WWMI_CUSTOM_NORMAL'
+
+
 def triangulate_object(context, obj):
     with OpenObject(context, obj, mode='OBJECT') as obj:
         me = obj.data
+        # Blender 4.1+ 的自定义法线以相对角点法线空间（由拓扑决定）的 short2 编码存储。
+        # bmesh 三角化会原样搬运该编码层，但角点法线空间已被改变，解码出的法线会被破坏，
+        # 表现就是导出后自定义法线等同于被清除。因此三角化前把角点法线烘焙到 float3 角点
+        # 属性中，三角化之后再写回自定义法线。
+        bake_custom_normals = me.has_custom_normals and len(me.loops) > 0
+        if bake_custom_normals:
+            loop_normals = numpy.zeros(len(me.loops) * 3, dtype=numpy.float32)
+            me.loops.foreach_get('normal', loop_normals)
+            custom_normals_attribute = me.attributes.new(
+                CUSTOM_NORMALS_ATTRIBUTE_NAME, 'FLOAT_VECTOR', 'CORNER')
+            custom_normals_attribute.data.foreach_set('vector', loop_normals)
         bm = bmesh.new()
         bm.from_mesh(me)
         bmesh.ops.triangulate(bm, faces=bm.faces[:])
         bm.to_mesh(me)
         bm.free()
+        if bake_custom_normals:
+            custom_normals_attribute = me.attributes.get(CUSTOM_NORMALS_ATTRIBUTE_NAME, None)
+            if custom_normals_attribute is not None:
+                loop_normals = numpy.zeros(len(me.loops) * 3, dtype=numpy.float32)
+                custom_normals_attribute.data.foreach_get('vector', loop_normals)
+                me.attributes.remove(custom_normals_attribute)
+                me.normals_split_custom_set(loop_normals.reshape(-1, 3).tolist())
 
 
 class OpenObjects:
