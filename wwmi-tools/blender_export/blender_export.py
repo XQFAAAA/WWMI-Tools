@@ -58,8 +58,9 @@ data_models: Dict[str, DataModel] = {
     'WWMI': DataModelWWMI(),
 }
 
-# Compute shader that fills extra bones (bone copy / bone displacement) of the merged skeleton
-BONE_COPY_SHADER_PATH = Path(os.path.realpath(__file__)).parent.parent / 'templates' / 'skeleton' / 'BoneCopy.hlsl'
+# Compute shaders that build extra / displaced bones of the merged skeleton
+BONE_SHADERS_PATH = Path(os.path.realpath(__file__)).parent.parent / 'templates' / 'skeleton'
+BONE_SHADER_FILES = ('BoneMove.hlsl', 'BoneCopy.hlsl')
 
 
 class ObjectMergerWWMI(ObjectMerger):
@@ -625,7 +626,9 @@ class ModExporter:
 
     @property
     def bone_copy_enabled(self) -> bool:
-        return self.cfg.bone_copy_armature is not None and self.cfg.mod_skeleton_type == 'MERGED_INSTANCE'
+        return (self.cfg.bone_copy_origin_armature is not None
+                and self.cfg.bone_copy_target_armature is not None
+                and self.cfg.mod_skeleton_type == 'MERGED_INSTANCE')
 
     def export_mod(self):
     
@@ -711,8 +714,15 @@ class ModExporter:
             raise ConfigError('component_collection', f'Components collection is not specified!')
         if self.cfg.component_collection not in list(get_scene_collections()):
             raise ConfigError('component_collection', f'Collection "{self.cfg.component_collection.name}" is not a member of "Scene Collection"!')
-        if self.cfg.bone_copy_armature is not None and self.cfg.mod_skeleton_type != 'MERGED_INSTANCE':
-            raise ConfigError('bone_copy_armature', '骨骼复制模块仅在 Merged Instance 骨架下生效！')
+        origin_armature = self.cfg.bone_copy_origin_armature
+        target_armature = self.cfg.bone_copy_target_armature
+        if origin_armature is not None or target_armature is not None:
+            if origin_armature is None:
+                raise ConfigError('bone_copy_origin_armature', '骨骼复制模块需要选定原始骨架与修改骨架！')
+            if target_armature is None:
+                raise ConfigError('bone_copy_target_armature', '骨骼复制模块需要选定原始骨架与修改骨架！')
+            if self.cfg.mod_skeleton_type != 'MERGED_INSTANCE':
+                raise ConfigError('bone_copy_target_armature', '骨骼复制模块仅在 Merged Instance 骨架下生效！')
 
     @staticmethod
     def _merge_shader_texture_usage(dicts):
@@ -880,7 +890,8 @@ class ModExporter:
         if self.bone_copy_enabled:
             bone_buffers, self.bone_copy = build_bone_buffers(
                 extracted_object=self.extracted_object,
-                armature=self.cfg.bone_copy_armature,
+                origin_armature=self.cfg.bone_copy_origin_armature,
+                target_armature=self.cfg.bone_copy_target_armature,
                 mesh_scale=100,
             )
             self.buffers.update(bone_buffers)
@@ -967,8 +978,8 @@ class ModExporter:
 
         for buffer_name, buffer in self.buffers.items():
             print(f'Writing {buffer_name}.buf...')
-            # Bone buffers of the bone copy module are grouped together with its compute shader
-            buffer_folder = self.meshes_path / 'Bones' if buffer_name.startswith('Bone') else self.meshes_path
+            # Bone buffers of the bone module are grouped together with its compute shaders
+            buffer_folder = self.mod_output_folder / 'Bones' if buffer_name.startswith('Bone') else self.meshes_path
             buffer_folder.mkdir(parents=True, exist_ok=True)
             with open(buffer_folder / f'{buffer_name}.buf', 'wb') as f:
                 f.write(buffer.get_bytes())
@@ -996,12 +1007,13 @@ class ModExporter:
                 self.ini.write(ini_path=self.mod_output_folder / 'mod.ini')
                 # self.ini.write(ini_path=self.mod_output_folder / 'mod_old.ini', ini_string=self.ini.build_old())
 
-            # Write BoneCopy compute shader used by the bone copy module
+            # Write compute shaders used by the bone copy / bone displacement module
             if self.bone_copy is not None:
-                shaders_path = self.mod_output_folder / 'Shaders' / 'Bones'
+                shaders_path = self.mod_output_folder / 'Bones'
                 shaders_path.mkdir(parents=True, exist_ok=True)
-                print('Writing BoneCopy.hlsl...')
-                shutil.copy(BONE_COPY_SHADER_PATH, shaders_path / 'BoneCopy.hlsl')
+                for shader_file in BONE_SHADER_FILES:
+                    print(f'Writing {shader_file}...')
+                    shutil.copy(BONE_SHADERS_PATH / shader_file, shaders_path / shader_file)
 
             # Write ListGUI
             if self.cfg.use_list_gui:

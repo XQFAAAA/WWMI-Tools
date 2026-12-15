@@ -219,12 +219,20 @@ class WWMI_Settings(bpy.types.PropertyGroup):
         max=16,
     ) # type: ignore
 
-    bone_copy_armature: PointerProperty(
-        name="Skeleton",
-        description="额外功能，非必选项。Armature that holds the exported skeleton. Bones with numeric names are exported to BonePosition/BoneParent, bones named `<index> copy <source index>` are also exported to BoneCopy. Leave empty to disable the bone copy module",
+    bone_copy_origin_armature: PointerProperty(
+        name="Origin Skeleton",
+        description="额外功能，非必选项。Skeleton extracted from the game, never modified. Used as the reference to detect bones moved in the target skeleton",
         type=bpy.types.Object,
         poll=lambda self, obj: obj.type == 'ARMATURE',
-        update=lambda self, context: self.on_update_clear_error('bone_copy_armature'),
+        update=lambda self, context: self.on_update_clear_error('bone_copy_origin_armature'),
+    ) # type: ignore
+
+    bone_copy_target_armature: PointerProperty(
+        name="Target Skeleton",
+        description="额外功能，非必选项。Modified skeleton. Bones named `<index> copy <source index>` are added to the merged skeleton (`553 copy 67`), bones whose rest transform differs from the origin skeleton are displaced. Leave empty to disable the module",
+        type=bpy.types.Object,
+        poll=lambda self, obj: obj.type == 'ARMATURE',
+        update=lambda self, context: self.on_update_clear_error('bone_copy_target_armature'),
     ) # type: ignore
 
     apply_all_modifiers: BoolProperty(

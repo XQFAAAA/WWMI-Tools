@@ -1,7 +1,7 @@
-// WWMI Tools: extra bones (bone copy / bone displacement) for the merged skeleton.
+// WWMI Tools: extra bones (bone copy) for the merged skeleton.
 //
-// Runs on the pooled skeleton buffers right after WWMI SkeletonMerger has merged the bones of
-// the previous frame, and before those buffers are copied into the ones bound to vs-cb3/vs-cb4.
+// Runs on the pooled skeleton buffers right after WWMI SkeletonMerger has merged the bones of the
+// previous frame, and before those buffers are copied into the ones bound to vs-cb3/vs-cb4.
 //
 // Every bone of the merged skeleton is a deformation matrix (`global * inverse bind`, identity at
 // bind pose) stored as 3 float4 rows:
@@ -9,23 +9,23 @@
 //     row1 = (m10, m11, m12, ty)
 //     row2 = (m20, m21, m22, tz)
 //
-// For every entry of BoneCopy.buf the matrix of an extra bone (an index beyond the original
-// skeleton range, i.e. `553 copy 67`) is rebuilt from the matrix of its copy source:
-//     rotation    = source rotation
-//     translation = source translation + offset - source rotation * offset
+// An extra bone (an index beyond the original skeleton range, i.e. `553 copy 67`) repeats the motion
+// of its copy source around its own rest transform. Repeating a motion in another rest frame is an
+// affine conjugation:
+//     deformation' = S * deformation * S^-1,  S = rest(target bone) * rest(source bone)^-1
 //
-// Which is `translate(offset) * source * translate(-offset)`: the copied bone repeats the source
-// deformation around its own position, so the swing origin is moved while the swing amplitude stays
-// identical to the source chain (the bone chain is moved in edit mode, not in pose mode).
+// The rest transforms come from the modified skeleton (BoneMatrixTarget), so the copy stays correct
+// when the source bone itself was moved in the modified skeleton (BoneMove.hlsl runs before this one).
+// For a bone that was only displaced, S is a pure translation and the result is the well known
+// `translate(d) * deformation * translate(-d)`.
 //
 // Entries of BoneCopy.buf are independent from each other, so every entry is processed by its own
-// thread. BoneParent.buf is exported but not used yet (parent-to-child ordering between threads can't
-// be guaranteed inside a single dispatch)
+// thread. BoneParent buffers are exported but not used yet (parent-to-child ordering between threads
+// can't be guaranteed inside a single dispatch).
 
-Buffer<float3> BonePosition : register(t0);     // R32G32B32_FLOAT, offset from the copy source bone to this bone
-Buffer<uint> BoneParent : register(t1);         // R32_UINT, parent bone index per index, 0xFFFF = no parent
-Buffer<uint> BoneCopy : register(t2);           // R32_UINT, low 16 bits = index, high 16 bits = copy source
-RWBuffer<float4> MergedSkeleton : register(u6);  // R32G32B32A32_FLOAT, 3 float4 per bone
+Buffer<float4> BoneMatrixTarget : register(t0); // R32G32B32A32_FLOAT, 3 float4 rows of rest transform per bone
+Buffer<uint> BoneCopy : register(t1);           // R32_UINT, low 16 bits = index, high 16 bits = copy source
+RWBuffer<float4> MergedSkeleton : register(u6); // R32G32B32A32_FLOAT, 3 float4 rows of deformation per bone
 
 Texture1D<float4> IniParams : register(t120);
 
@@ -37,23 +37,85 @@ Texture1D<float4> IniParams : register(t120);
 static const float3x3 Identity3x3 = {1, 0, 0, 0, 1, 0, 0, 0, 1};
 
 
-void LoadBone(uint bone_index, out float3x3 rotation, out float3 translation)
+struct AffineTransform
+{
+    float3x3 rotation;
+    float3 translation;
+};
+
+
+AffineTransform LoadTransform(Buffer<float4> buffer, uint bone_index)
+{
+    uint offset = bone_index * 3;
+    float4 row0 = buffer[offset];
+    float4 row1 = buffer[offset + 1];
+    float4 row2 = buffer[offset + 2];
+
+    AffineTransform transform;
+    transform.rotation = float3x3(row0.xyz, row1.xyz, row2.xyz);
+    transform.translation = float3(row0.w, row1.w, row2.w);
+    return transform;
+}
+
+AffineTransform LoadBone(uint bone_index)
 {
     uint offset = bone_index * 3;
     float4 row0 = MergedSkeleton[offset];
     float4 row1 = MergedSkeleton[offset + 1];
     float4 row2 = MergedSkeleton[offset + 2];
-    rotation = float3x3(row0.xyz, row1.xyz, row2.xyz);
-    translation = float3(row0.w, row1.w, row2.w);
+
+    AffineTransform transform;
+    transform.rotation = float3x3(row0.xyz, row1.xyz, row2.xyz);
+    transform.translation = float3(row0.w, row1.w, row2.w);
+    return transform;
 }
 
-void StoreBone(uint bone_index, float3x3 rotation, float3 translation)
+void StoreBone(uint bone_index, AffineTransform transform)
 {
     uint offset = bone_index * 3;
-    MergedSkeleton[offset] = float4(rotation[0], translation.x);
-    MergedSkeleton[offset + 1] = float4(rotation[1], translation.y);
-    MergedSkeleton[offset + 2] = float4(rotation[2], translation.z);
+    MergedSkeleton[offset] = float4(transform.rotation[0], transform.translation.x);
+    MergedSkeleton[offset + 1] = float4(transform.rotation[1], transform.translation.y);
+    MergedSkeleton[offset + 2] = float4(transform.rotation[2], transform.translation.z);
 }
+
+AffineTransform Multiply(AffineTransform a, AffineTransform b)
+{
+    AffineTransform result;
+    result.rotation = mul(a.rotation, b.rotation);
+    result.translation = mul(a.rotation, b.translation) + a.translation;
+    return result;
+}
+
+// Bone matrices may carry the skeleton scale, so a proper 3x3 inverse is used instead of assuming
+// an orthonormal rotation
+float3x3 InverseRotation(float3x3 rotation)
+{
+    float3 c0 = cross(rotation[1], rotation[2]);
+    float3 c1 = cross(rotation[2], rotation[0]);
+    float3 c2 = cross(rotation[0], rotation[1]);
+    float determinant = dot(rotation[0], c0);
+    if (abs(determinant) < 1e-8)
+    {
+        // Bone data is missing, fall back to no rotation
+        return Identity3x3;
+    }
+    return transpose(float3x3(c0, c1, c2)) / determinant;
+}
+
+AffineTransform Invert(AffineTransform transform)
+{
+    AffineTransform result;
+    result.rotation = InverseRotation(transform.rotation);
+    result.translation = -mul(result.rotation, transform.translation);
+    return result;
+}
+
+// `frame * transform * frame^-1`, i.e. the given transform expressed in another rest frame
+AffineTransform Conjugate(AffineTransform transform, AffineTransform frame)
+{
+    return Multiply(Multiply(frame, transform), Invert(frame));
+}
+
 
 [numthreads(64, 1, 1)]
 void main(uint3 thread_id : SV_DispatchThreadID)
@@ -68,32 +130,14 @@ void main(uint3 thread_id : SV_DispatchThreadID)
     uint packed_entry = BoneCopy[entry_id];
     uint bone_index = packed_entry & 0xFFFF;
     uint source_index = packed_entry >> 16;
-    if (bone_index >= BoneIndexLimit)
+    if (bone_index >= BoneIndexLimit || source_index >= BoneIndexLimit)
     {
         return;
     }
 
-    float3x3 rotation = Identity3x3;
-    float3 translation = float3(0, 0, 0);
+    // Rest frame of the source bone re-expressed as the rest frame of the extra bone
+    AffineTransform frame = Multiply(LoadTransform(BoneMatrixTarget, bone_index),
+                                     Invert(LoadTransform(BoneMatrixTarget, source_index)));
 
-    if (source_index < BoneIndexLimit)
-    {
-        // The bone repeats the deformation of its copy source around its own position (moving the
-        // bone in edit mode in Blender terms), so the swing origin is moved while the swing
-        // amplitude stays exactly the same as the source chain
-        LoadBone(source_index, rotation, translation);
-        float3 offset = BonePosition[bone_index];
-        translation += offset - mul(rotation, offset);
-    }
-    else
-    {
-        // No copy source: the bone just repeats the deformation of its parent
-        uint parent_index = BoneParent[bone_index];
-        if (parent_index < BoneIndexLimit)
-        {
-            LoadBone(parent_index, rotation, translation);
-        }
-    }
-
-    StoreBone(bone_index, rotation, translation);
+    StoreBone(bone_index, Conjugate(LoadBone(source_index), frame));
 }

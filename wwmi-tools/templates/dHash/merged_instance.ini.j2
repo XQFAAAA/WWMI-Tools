@@ -148,13 +148,22 @@ $last_instance_id = $instance_id
 $PoolMergeStatus_{{ loop.index0 }}[*] = 0
 {%- endfor %}
 {%- if bone_copy %}
-{{note("Apply extra bones of the pooled skeletons merged in previous frame")}}
+{{note("Apply moved bones and extra bones of the pooled skeletons merged in previous frame")}}
 {{note("Must run before the copies below, since compute shader can only write into the RW pool buffers")}}
 {%- for instance in range(cfg.mod_merged_instance_count) %}
+{%- if bone_copy.move_count %}
+cs-u6 = PoolMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
+run = CommandListApplyMovedBones
+cs-u6 = PoolExtraMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
+run = CommandListApplyMovedBones
+{%- endif %}
+{%- if bone_copy.count %}
+{{note("Extra bones run after moved bones, so a copy picks up the displaced motion of its source")}}
 cs-u6 = PoolMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
 run = CommandListApplyExtraBones
 cs-u6 = PoolExtraMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
 run = CommandListApplyExtraBones
+{%- endif %}
 {%- endfor %}
 {%- endif %}
 {{note("Copy skeleton merged in previous frame to new buffer so we could force it to vs-cb4 slot")}}
@@ -175,22 +184,49 @@ PoolExtraMergedSkeleton[$PoolInstanceID[{{ instance }}]] = copy PoolExtraMergedS
 [ResourceExtraMergedSkeletonOverride]
 [ResourceMergedSkeletonOverride]
 
-{%- if bone_copy %}
+{%- if bone_copy and bone_copy.move_count %}
+
+{{note("Applies bones moved in the modified skeleton to the pooled skeleton currently bound to cs-u6")}}
+{{note("Moved bone repeats its motion around its new rest transform (edit mode move)")}}
+[CommandListApplyMovedBones]
+{{note("Number of moved bones to process")}}
+x1 = {{ bone_copy.move_count }}
+{{note("Moved bones data")}}
+cs-t0 = ResourceBoneMatrixOriginBuffer
+cs-t1 = ResourceBoneMatrixTargetBuffer
+cs-t2 = ResourceBoneMoveBuffer
+run = CustomShaderBoneMove
+
+{{note("Conjugates the deformation of a moved bone with its new rest transform")}}
+[CustomShaderBoneMove]
+cs = Bones/BoneMove.hlsl
+vs = null
+ps = null
+hs = null
+ds = null
+gs = null
+{{note("One thread per moved bone")}}
+dispatch = {{ (bone_copy.move_count + 63) // 64 }}, 1, 1
+cs-u6 = null
+cs-t0 = null
+cs-t1 = null
+cs-t2 = null
+{%- endif %}
+{%- if bone_copy and bone_copy.count %}
 
 {{note("Applies extra bones to the pooled skeleton currently bound to cs-u6")}}
-{{note("Extra bone repeats the motion of its copy source around its own position (edit mode move)")}}
+{{note("Extra bone repeats the motion of its copy source around its own rest transform (edit mode move)")}}
 [CommandListApplyExtraBones]
 {{note("Number of extra bones to process")}}
 x1 = {{ bone_copy.count }}
 {{note("Extra bones data")}}
-cs-t0 = ResourceBonePositionBuffer
-cs-t1 = ResourceBoneParentBuffer
-cs-t2 = ResourceBoneCopyBuffer
+cs-t0 = ResourceBoneMatrixTargetBuffer
+cs-t1 = ResourceBoneCopyBuffer
 run = CustomShaderBoneCopy
 
 {{note("Fills matrices of the extra bones in the merged skeleton bound to cs-u6")}}
 [CustomShaderBoneCopy]
-cs = Shaders/Bones/BoneCopy.hlsl
+cs = Bones/BoneCopy.hlsl
 vs = null
 ps = null
 hs = null
@@ -201,7 +237,6 @@ dispatch = {{ (bone_copy.count + 63) // 64 }}, 1, 1
 cs-u6 = null
 cs-t0 = null
 cs-t1 = null
-cs-t2 = null
 {%- endif %}
 
 ; Resources: Mod Info -------------------------
@@ -724,7 +759,7 @@ format = {{ buffer.layout.semantics[0].get_format() }}
 {%- if "BlendRemap" not in buffer_name and "Bone" not in buffer_name %}
 stride = {{ buffer.layout.stride }}
 {%- endif %}
-filename = Meshes/{% if "Bone" in buffer_name %}Bones/{% endif %}{{ buffer_name }}.buf
+filename = {% if "Bone" in buffer_name %}Bones{% else %}Meshes{% endif %}/{{ buffer_name }}.buf
 
 {%- endfor %}
 

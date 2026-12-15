@@ -173,10 +173,14 @@ class WWMI_TOOLS_PT_SIDEBAR(bpy.types.Panel):
 
                 box.row().prop(cfg, 'use_list_gui')
 
-                # Bone copy module: selecting a skeleton enables it, only supported by Merged Instance
-                row = add_row_with_error_handler(box, cfg, 'bone_copy_armature')
+                # Bone copy module: selecting both skeletons enables it, only supported by Merged Instance
+                row = add_row_with_error_handler(box, cfg, 'bone_copy_origin_armature')
                 row.enabled = cfg.mod_skeleton_type == 'MERGED_INSTANCE'
-                row.prop(cfg, 'bone_copy_armature', icon='ARMATURE_DATA')
+                row.prop(cfg, 'bone_copy_origin_armature', icon='ARMATURE_DATA')
+
+                row = add_row_with_error_handler(box, cfg, 'bone_copy_target_armature')
+                row.enabled = cfg.mod_skeleton_type == 'MERGED_INSTANCE'
+                row.prop(cfg, 'bone_copy_target_armature', icon='ARMATURE_DATA')
 
             layout.separator()
 
