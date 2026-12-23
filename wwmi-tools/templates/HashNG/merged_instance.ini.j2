@@ -386,6 +386,7 @@ endif
 
 {{note("Overrides textures via triggering [ResourceTextureX] sections by calling chechtextureoverride on ps-t slots")}}
 [CommandListTriggerResourceOverrides]
+run = SnapshotInitialTextures
 {{note("Trigger texture sections to replace texture with matching hash")}}
 {%- for slot_idx in range(cfg.max_ps_t + 1) %}
 CheckTextureOverride = ps-t{{ slot_idx }}
@@ -451,6 +452,8 @@ if ResourceBlendBufferOverride !== null
     ResourceMergedSkeletonOverride = null
     ResourceExtraMergedSkeletonOverride = null
 endif
+{{note("Reset textures in all ps-t slots back to captured for the current draw call.")}}
+run = RestoreInitialTextures
 
 {%- for component in extracted_object.components %}
 {%- set component_index = loop.index0 %}
