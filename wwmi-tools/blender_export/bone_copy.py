@@ -1,5 +1,7 @@
+import math
 import re
 
+import mathutils
 import numpy
 
 from typing import Dict, List, Optional, Tuple
@@ -47,9 +49,10 @@ class BoneCopyEntry:
 @dataclass
 class BoneCopyData:
     original_bone_count: int = 0
-    # Extra bones (index beyond the original skeleton range) listed in BoneCopy.buf
+    # Extra bones (index beyond the original skeleton range) listed in BoneCopy.buf, parent first
     entries: List[BoneCopyEntry] = field(default_factory=list)
-    # Original bones whose rest transform differs between the two skeletons, listed in BoneMove.buf
+    # Original bones whose target deformation differs from the game one, listed in BoneMove.buf
+    # parent first
     moved_indices: List[int] = field(default_factory=list)
 
     @property
@@ -88,29 +91,47 @@ def get_bone_parent(bone) -> int:
     return parent_index
 
 
-def get_rest_matrix(bone, mesh_scale: float) -> numpy.ndarray:
-    """Rest transform (3x4) of a bone, in the units of the exported mesh.
+def get_mesh_export_transform(mesh_rotation: Tuple[float, ...], mirror_mesh: bool) -> numpy.ndarray:
+    """Rotation part of the coordinate transform applied to exported mesh vertices.
+
+    Matches `DataModel` export converters: scale, then rotate by `mesh_rotation`, then mirror X.
+    Rest transforms must be expressed in the same coordinate space as the game's merged skeleton
+    buffer, otherwise the bone frame `target * origin^-1` is conjugated by the wrong axes and
+    rotated bones (fingers, etc.) swing around a displaced pivot.
+    """
+    rotation = numpy.array(
+        mathutils.Euler(tuple(map(math.radians, mesh_rotation)), 'XYZ').to_matrix(),
+        dtype=numpy.float64)
+    if mirror_mesh:
+        rotation = numpy.diag([-1.0, 1.0, 1.0]) @ rotation
+    return rotation
+
+
+def get_rest_matrix(bone, mesh_scale: float, export_transform: Optional[numpy.ndarray] = None) -> numpy.ndarray:
+    """Rest transform (3x4) of a bone, in the units and coordinates of the exported mesh.
 
     Rotation is taken from the bone matrix with its scale stripped (imported skeletons can carry a
     large scale in their bone matrices), so both skeletons are compared in the same units.
-
-    Mirrored export is intentionally not applied here: `Mirror Mesh` only changes the exported mesh
-    data (the skeleton is authored in the orientation the game expects), so flipping an axis of the
-    rest transform would move the extra / displaced bones away from the geometry.
     """
     rotation = numpy.array(bone.matrix_local.to_quaternion().to_matrix(), dtype=numpy.float64)
     translation = numpy.array(bone.head_local, dtype=numpy.float64) * mesh_scale
+    if export_transform is not None:
+        rotation = export_transform @ rotation
+        translation = export_transform @ translation
     return numpy.hstack((rotation, translation.reshape(3, 1)))
 
 
-def collect_rest_matrices(armature, mesh_scale: float) -> Dict[int, numpy.ndarray]:
+def collect_rest_matrices(
+        armature,
+        mesh_scale: float,
+        export_transform: Optional[numpy.ndarray] = None) -> Dict[int, numpy.ndarray]:
     """Maps bone index to its rest transform, as authored in the given skeleton."""
     matrices: Dict[int, numpy.ndarray] = {}
     for bone in armature.data.bones:
         parsed = parse_bone_name(bone.name)
         if parsed is None:
             continue
-        matrices[parsed[0]] = get_rest_matrix(bone, mesh_scale)
+        matrices[parsed[0]] = get_rest_matrix(bone, mesh_scale, export_transform)
     return matrices
 
 
@@ -169,19 +190,111 @@ def collect_bones(target_armature, original_bone_count: int) -> Dict[int, BoneCo
     return bones
 
 
-def collect_moved_bones(
+def sort_bones_parent_first(
+        indices,
+        origin_parents: numpy.ndarray,
+        target_parents: numpy.ndarray) -> List[int]:
+    """Orders bones so a parent is always listed before its children in both hierarchies."""
+    index_set = set(indices)
+    adjacency = {index: set() for index in indices}
+    indegree = {index: 0 for index in indices}
+
+    for index in indices:
+        for parent in (int(origin_parents[index]), int(target_parents[index])):
+            if parent in index_set and parent != index and index not in adjacency[parent]:
+                adjacency[parent].add(index)
+                indegree[index] += 1
+
+    ready = sorted(index for index in indices if indegree[index] == 0)
+    ordered: List[int] = []
+    while ready:
+        parent = ready.pop(0)
+        ordered.append(parent)
+        for child in sorted(adjacency[parent]):
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                ready.append(child)
+        ready.sort()
+
+    if len(ordered) != len(indices):
+        raise ConfigError('bone_copy_target_armature',
+                          '修改骨架的骨骼父子关系在原始骨架与目标骨架之间存在循环，无法按父子级顺序计算')
+
+    return ordered
+
+
+def collect_affected_bones(
         origin_matrices: Dict[int, numpy.ndarray],
         target_matrices: Dict[int, numpy.ndarray],
+        origin_parents: numpy.ndarray,
+        target_parents: numpy.ndarray,
         original_bone_count: int) -> List[int]:
-    """Indices of original bones whose rest transform differs between the two skeletons."""
-    moved: List[int] = []
-    for index in sorted(set(origin_matrices) & set(target_matrices)):
-        if index >= original_bone_count:
-            continue
-        if not numpy.allclose(origin_matrices[index], target_matrices[index],
-                              rtol=0.0, atol=REST_MATRIX_TOLERANCE):
-            moved.append(index)
-    return moved
+    """Original bones whose target deformation differs from the game one, parent first.
+
+    A bone is affected when its rest transform or parent differs between the two skeletons, and
+    every target descendant of an affected bone is affected too: its accumulated deformation is
+    rebuilt from the target accumulated deformation of its parent.
+    """
+    candidates = [
+        index for index in sorted(set(origin_matrices) & set(target_matrices))
+        if index < original_bone_count
+    ]
+    candidate_set = set(candidates)
+
+    children = {index: [] for index in candidates}
+    for index in candidates:
+        parent = int(target_parents[index])
+        if parent in candidate_set and parent != index:
+            children[parent].append(index)
+
+    affected = set()
+    queue = []
+    for index in candidates:
+        origin_parent = int(origin_parents[index])
+        target_parent = int(target_parents[index])
+        if origin_parent != target_parent or not numpy.allclose(
+                origin_matrices[index], target_matrices[index],
+                rtol=0.0, atol=REST_MATRIX_TOLERANCE):
+            affected.add(index)
+            queue.append(index)
+
+    for index in queue:
+        for child in children.get(index, []):
+            if child not in affected:
+                affected.add(child)
+                queue.append(child)
+
+    return sort_bones_parent_first(affected, origin_parents, target_parents)
+
+
+def sort_entries_parent_first(entries: List[BoneCopyEntry], parents: numpy.ndarray) -> List[BoneCopyEntry]:
+    """Orders extra bones so an extra bone parent is always listed before its children."""
+    entries_by_index = {entry.index: entry for entry in entries}
+    depths: Dict[int, int] = {}
+
+    def get_depth(index: int) -> int:
+        if index in depths:
+            return depths[index]
+
+        chain = []
+        current = index
+        while current not in depths:
+            chain.append(current)
+            parent = int(parents[current])
+            if parent == current or parent not in entries_by_index:
+                depths[current] = 0
+                chain.pop()
+                break
+            current = parent
+
+        depth = depths[current]
+        while chain:
+            node = chain.pop()
+            depth += 1
+            depths[node] = depth
+        return depths[index]
+
+    return sorted(entries, key=lambda entry: (get_depth(entry.index), entry.index))
 
 
 def build_matrix_buffer(matrices: Dict[int, numpy.ndarray]) -> NumpyBuffer:
@@ -231,22 +344,31 @@ def build_bone_buffers(
         origin_armature,
         target_armature,
         mesh_scale: float,
+        mesh_rotation: Tuple[float, ...] = (0.0, 0.0, 0.0),
+        mirror_mesh: bool = False,
 ) -> Tuple[Dict[str, NumpyBuffer], BoneCopyData]:
     """Builds the bone module buffers from the origin and target skeletons.
 
-    The game skeleton buffer holds deformation matrices (`global * inverse bind`), i.e. `vertex' =
-    matrix * vertex` of the bind pose, and the matrix is identity when the skeleton is at bind pose.
-    Both an extra bone and an original bone moved in the target skeleton repeat a source motion
-    around their own rest transform, which is an affine conjugation of that motion:
-    `deformation' = rest_target * rest_source^-1 * deformation * (rest_target * rest_source^-1)^-1`.
-    In Blender terms the bone is moved in edit mode, not in pose mode.
+    The game skeleton buffer holds accumulated deformation matrices (`global * inverse bind`), i.e.
+    `vertex' = matrix * vertex` of the bind pose, and the matrix is identity when the skeleton is at
+    bind pose. A bone's accumulated deformation is decomposed into the parent accumulated
+    deformation and the bone single deformation:
+        deformation = parent_deformation * single_deformation
+    The single deformation is expressed in the bone rest frame, so changing the rest transform only
+    re-expresses the single deformation (`S * single * S^-1`, `S = rest_target * rest_origin^-1`),
+    and the accumulated deformation is rebuilt from the target parent accumulated deformation in
+    parent-to-child order. In Blender terms bones are moved in edit mode, not in pose mode.
+
+    An extra bone with a copy source repeats the source bone's single motion around its own rest
+    transform, then inherits its target parent accumulated deformation. An extra bone without a
+    copy source keeps identity single deformation and repeats its parent deformation.
 
     BoneMatrixOrigin (3x float4 per bone): rest transforms of the original (game) skeleton.
     BoneMatrixTarget (3x float4 per bone): rest transforms of the modified skeleton.
     BoneParentOrigin (uint per bone):      parent index inside the original skeleton.
     BoneParentTarget (uint per bone):      parent index inside the modified skeleton.
-    BoneMove   (packed index/source):      original bones moved in the modified skeleton (source = index).
-    BoneCopy   (packed index/source):      extra bones and the bone they copy, 0xFFFF for no source.
+    BoneMove   (packed index/source):      affected original bones, parent before children (source = index).
+    BoneCopy   (packed index/source):      extra bones, parent before children, 0xFFFF for no source.
 
     Missing bones are written as identity transforms, so a buffer entry that is never read can't
     produce a degenerate matrix.
@@ -254,11 +376,16 @@ def build_bone_buffers(
     original_bone_count = get_original_bone_count(extracted_object)
     bones = collect_bones(target_armature, original_bone_count)
 
-    origin_matrices = collect_rest_matrices(origin_armature, mesh_scale)
-    target_matrices = collect_rest_matrices(target_armature, mesh_scale)
-    moved_indices = collect_moved_bones(origin_matrices, target_matrices, original_bone_count)
+    export_transform = get_mesh_export_transform(mesh_rotation, mirror_mesh)
+    origin_matrices = collect_rest_matrices(origin_armature, mesh_scale, export_transform)
+    target_matrices = collect_rest_matrices(target_armature, mesh_scale, export_transform)
+    origin_parents = collect_parents(origin_armature)
+    target_parents = collect_parents(target_armature)
+    moved_indices = collect_affected_bones(
+        origin_matrices, target_matrices, origin_parents, target_parents, original_bone_count)
 
     entries = [entry for index, entry in sorted(bones.items()) if index >= original_bone_count]
+    entries = sort_entries_parent_first(entries, target_parents)
 
     if len(entries) == 0 and len(moved_indices) == 0:
         raise ConfigError('bone_copy_target_armature',
@@ -269,8 +396,8 @@ def build_bone_buffers(
     buffers = {
         'BoneMatrixOrigin': build_matrix_buffer(origin_matrices),
         'BoneMatrixTarget': build_matrix_buffer(target_matrices),
-        'BoneParentOrigin': build_index_buffer(collect_parents(origin_armature)),
-        'BoneParentTarget': build_index_buffer(collect_parents(target_armature)),
+        'BoneParentOrigin': build_index_buffer(origin_parents),
+        'BoneParentTarget': build_index_buffer(target_parents),
     }
 
     if len(moved_indices) > 0:
@@ -280,7 +407,7 @@ def build_bone_buffers(
         buffers['BoneCopy'] = build_index_buffer(
             pack_entries([(entry.index, NO_BONE if entry.source is None else entry.source) for entry in entries]))
 
-    print(f'Bone copy module: {len(entries)} extra bone(s), {len(moved_indices)} moved bone(s), '
+    print(f'Bone copy module: {len(entries)} extra bone(s), {len(moved_indices)} affected original bone(s), '
           f'{original_bone_count} original bone(s)')
 
     return buffers, BoneCopyData(

@@ -1,36 +1,44 @@
 // WWMI Tools: extra bones (bone copy) for the merged skeleton.
 //
 // Runs on the pooled skeleton buffers right after WWMI SkeletonMerger has merged the bones of the
-// previous frame, and before those buffers are copied into the ones bound to vs-cb3/vs-cb4.
+// previous frame, and after BoneMove.hlsl has rebuilt the modified original bones, so a copy source
+// already carries its target accumulated deformation.
 //
-// Every bone of the merged skeleton is a deformation matrix (`global * inverse bind`, identity at
-// bind pose) stored as 3 float4 rows:
+// Every bone of the merged skeleton is an accumulated deformation matrix (`global * inverse bind`,
+// identity at bind pose) stored as 3 float4 rows:
 //     row0 = (m00, m01, m02, tx)
 //     row1 = (m10, m11, m12, ty)
 //     row2 = (m20, m21, m22, tz)
 //
-// An extra bone (an index beyond the original skeleton range, i.e. `553 copy 67`) repeats the motion
-// of its copy source around its own rest transform. Repeating a motion in another rest frame is an
-// affine conjugation:
-//     deformation' = S * deformation * S^-1,  S = rest(target bone) * rest(source bone)^-1
+// An accumulated deformation is decomposed into the parent accumulated deformation and the bone
+// single deformation:
+//     deformation = parent_deformation * single_deformation
+//     single_deformation = parent_deformation^-1 * deformation
+// An extra bone with a copy source repeats the source bone's single motion around its own rest
+// transform, then inherits its own target parent accumulated deformation:
+//     source_single = source_parent_deformation^-1 * source_deformation
+//     bone_single = S * source_single * S^-1,  S = rest(target bone) * rest(target source)^-1
+//     deformation' = parent_deformation' * bone_single
+// An extra bone without a copy source keeps identity single deformation and repeats its parent
+// deformation.
 //
-// The rest transforms come from the modified skeleton (BoneMatrixTarget), so the copy stays correct
-// when the source bone itself was moved in the modified skeleton (BoneMove.hlsl runs before this one).
-// For a bone that was only displaced, S is a pure translation and the result is the well known
-// `translate(d) * deformation * translate(-d)`.
+// Entries of BoneCopy.buf are sorted parent first, so a copied bone chain is processed in
+// parent-to-child order and each bone reads already rebuilt parent matrices.
 //
-// Entries of BoneCopy.buf are independent from each other, so every entry is processed by its own
-// thread. BoneParent buffers are exported but not used yet (parent-to-child ordering between threads
-// can't be guaranteed inside a single dispatch).
+// In Blender terms the bone is moved in edit mode, not in pose mode: the swing origin moves while
+// the swing amplitude stays the same.
 
 Buffer<float4> BoneMatrixTarget : register(t0); // R32G32B32A32_FLOAT, 3 float4 rows of rest transform per bone
 Buffer<uint> BoneCopy : register(t1);           // R32_UINT, low 16 bits = index, high 16 bits = copy source
+Buffer<uint> BoneParentTarget : register(t2);   // R32_UINT, parent index inside the modified skeleton
 RWBuffer<float4> MergedSkeleton : register(u6); // R32G32B32A32_FLOAT, 3 float4 rows of deformation per bone
 
 Texture1D<float4> IniParams : register(t120);
 
 // Number of entries in BoneCopy.buf
 #define EntryCount IniParams[1].x
+// Number of original bones present in the merged skeleton buffer
+#define OriginalBoneCount IniParams[2].x
 // Merged skeleton buffer holds 1024 bones
 #define BoneIndexLimit 1024
 
@@ -43,6 +51,14 @@ struct AffineTransform
     float3 translation;
 };
 
+
+AffineTransform IdentityTransform()
+{
+    AffineTransform transform;
+    transform.rotation = Identity3x3;
+    transform.translation = float3(0, 0, 0);
+    return transform;
+}
 
 AffineTransform LoadTransform(Buffer<float4> buffer, uint bone_index)
 {
@@ -117,27 +133,54 @@ AffineTransform Conjugate(AffineTransform transform, AffineTransform frame)
 }
 
 
-[numthreads(64, 1, 1)]
+[numthreads(1, 1, 1)]
 void main(uint3 thread_id : SV_DispatchThreadID)
 {
-    // Every entry of BoneCopy.buf is an independent bone, so one thread per entry is enough
-    uint entry_id = thread_id.x;
-    if (entry_id >= (uint)EntryCount)
+    uint entry_count = (uint)EntryCount;
+    uint original_bone_count = (uint)OriginalBoneCount;
+
+    // Entries are sorted parent first, so extra bone parents are already rebuilt
+    for (uint entry_id = 0; entry_id < entry_count; entry_id++)
     {
-        return;
+        uint packed_entry = BoneCopy[entry_id];
+        uint bone_index = packed_entry & 0xFFFF;
+        uint source_index = packed_entry >> 16;
+        if (bone_index >= BoneIndexLimit)
+        {
+            continue;
+        }
+
+        uint parent_index = BoneParentTarget[bone_index];
+        AffineTransform parent_deformation = IdentityTransform();
+        if (parent_index < BoneIndexLimit)
+        {
+            parent_deformation = LoadBone(parent_index);
+        }
+
+        // Without a copy source the bone has identity single deformation and repeats its parent
+        AffineTransform bone_deformation = parent_deformation;
+        if (source_index < BoneIndexLimit)
+        {
+            // Decompose source accumulated deformation into source parent accumulated deformation
+            // and source single deformation
+            uint source_parent_index = BoneParentTarget[source_index];
+            AffineTransform source_parent_deformation = IdentityTransform();
+            if (source_parent_index < original_bone_count && source_parent_index < BoneIndexLimit)
+            {
+                source_parent_deformation = LoadBone(source_parent_index);
+            }
+            AffineTransform source_deformation = LoadBone(source_index);
+            AffineTransform source_single_deformation =
+                Multiply(Invert(source_parent_deformation), source_deformation);
+
+            // Rest frame of the source bone re-expressed as the rest frame of the extra bone
+            AffineTransform frame = Multiply(LoadTransform(BoneMatrixTarget, bone_index),
+                                             Invert(LoadTransform(BoneMatrixTarget, source_index)));
+            AffineTransform bone_single_deformation = Conjugate(source_single_deformation, frame);
+            bone_deformation = Multiply(parent_deformation, bone_single_deformation);
+        }
+
+        StoreBone(bone_index, bone_deformation);
+        DeviceMemoryBarrier();
     }
-
-    uint packed_entry = BoneCopy[entry_id];
-    uint bone_index = packed_entry & 0xFFFF;
-    uint source_index = packed_entry >> 16;
-    if (bone_index >= BoneIndexLimit || source_index >= BoneIndexLimit)
-    {
-        return;
-    }
-
-    // Rest frame of the source bone re-expressed as the rest frame of the extra bone
-    AffineTransform frame = Multiply(LoadTransform(BoneMatrixTarget, bone_index),
-                                     Invert(LoadTransform(BoneMatrixTarget, source_index)));
-
-    StoreBone(bone_index, Conjugate(LoadBone(source_index), frame));
 }

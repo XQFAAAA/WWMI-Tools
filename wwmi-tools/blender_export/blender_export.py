@@ -893,6 +893,8 @@ class ModExporter:
                 origin_armature=self.cfg.bone_copy_origin_armature,
                 target_armature=self.cfg.bone_copy_target_armature,
                 mesh_scale=100,
+                mesh_rotation=(0, 0, 180),
+                mirror_mesh=self.cfg.mirror_mesh,
             )
             self.buffers.update(bone_buffers)
 

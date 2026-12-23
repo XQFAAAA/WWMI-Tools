@@ -186,18 +186,22 @@ PoolExtraMergedSkeleton[$PoolInstanceID[{{ instance }}]] = copy PoolExtraMergedS
 
 {%- if bone_copy and bone_copy.move_count %}
 
-{{note("Applies bones moved in the modified skeleton to the pooled skeleton currently bound to cs-u6")}}
-{{note("Moved bone repeats its motion around its new rest transform (edit mode move)")}}
+{{note("Applies bones modified in the modified skeleton to the pooled skeleton currently bound to cs-u6")}}
+{{note("Rebuilds accumulated deformations parent-to-child from target single deformations")}}
 [CommandListApplyMovedBones]
-{{note("Number of moved bones to process")}}
+{{note("Number of modified original bones to process")}}
 x1 = {{ bone_copy.move_count }}
-{{note("Moved bones data")}}
+{{note("Number of original bones present in merged skeleton buffer")}}
+x2 = {{ bone_copy.original_bone_count }}
+{{note("Modified bones data")}}
 cs-t0 = ResourceBoneMatrixOriginBuffer
 cs-t1 = ResourceBoneMatrixTargetBuffer
 cs-t2 = ResourceBoneMoveBuffer
+cs-t3 = ResourceBoneParentOriginBuffer
+cs-t4 = ResourceBoneParentTargetBuffer
 run = CustomShaderBoneMove
 
-{{note("Conjugates the deformation of a moved bone with its new rest transform")}}
+{{note("Decomposes and rebuilds deformations of modified bones in parent-to-child order")}}
 [CustomShaderBoneMove]
 cs = Bones/BoneMove.hlsl
 vs = null
@@ -205,23 +209,28 @@ ps = null
 hs = null
 ds = null
 gs = null
-{{note("One thread per moved bone")}}
-dispatch = {{ (bone_copy.move_count + 63) // 64 }}, 1, 1
+{{note("Single thread processes entries sequentially (parent before child)")}}
+dispatch = 1, 1, 1
 cs-u6 = null
 cs-t0 = null
 cs-t1 = null
 cs-t2 = null
+cs-t3 = null
+cs-t4 = null
 {%- endif %}
 {%- if bone_copy and bone_copy.count %}
 
 {{note("Applies extra bones to the pooled skeleton currently bound to cs-u6")}}
-{{note("Extra bone repeats the motion of its copy source around its own rest transform (edit mode move)")}}
+{{note("Extra bone copies source single motion and inherits its target parent deformation")}}
 [CommandListApplyExtraBones]
 {{note("Number of extra bones to process")}}
 x1 = {{ bone_copy.count }}
+{{note("Number of original bones present in merged skeleton buffer")}}
+x2 = {{ bone_copy.original_bone_count }}
 {{note("Extra bones data")}}
 cs-t0 = ResourceBoneMatrixTargetBuffer
 cs-t1 = ResourceBoneCopyBuffer
+cs-t2 = ResourceBoneParentTargetBuffer
 run = CustomShaderBoneCopy
 
 {{note("Fills matrices of the extra bones in the merged skeleton bound to cs-u6")}}
@@ -232,11 +241,12 @@ ps = null
 hs = null
 ds = null
 gs = null
-{{note("One thread per extra bone")}}
-dispatch = {{ (bone_copy.count + 63) // 64 }}, 1, 1
+{{note("Single thread processes entries sequentially (parent before child)")}}
+dispatch = 1, 1, 1
 cs-u6 = null
 cs-t0 = null
 cs-t1 = null
+cs-t2 = null
 {%- endif %}
 
 ; Resources: Mod Info -------------------------
