@@ -148,17 +148,18 @@ $last_instance_id = $instance_id
 $PoolMergeStatus_{{ loop.index0 }}[*] = 0
 {%- endfor %}
 {%- if bone_copy %}
-{{note("Apply moved bones and extra bones of the pooled skeletons merged in previous frame")}}
+{{note("Apply moved bones, global transform and extra bones of the pooled skeletons merged in previous frame")}}
 {{note("Must run before the copies below, since compute shader can only write into the RW pool buffers")}}
 {%- for instance in range(cfg.mod_merged_instance_count) %}
-{%- if bone_copy.move_count %}
+{%- if bone_copy.move_count or bone_copy.has_global_transform %}
+{{note("Apply moved bones and picked global transform object in a single command list")}}
 cs-u6 = PoolMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
-run = CommandListApplyMovedBones
+run = CommandListApplyBoneModifications
 cs-u6 = PoolExtraMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
-run = CommandListApplyMovedBones
+run = CommandListApplyBoneModifications
 {%- endif %}
 {%- if bone_copy.count %}
-{{note("Extra bones run after moved bones, so a copy picks up the displaced motion of its source")}}
+{{note("Extra bones run after moved bones and global transform, so a copy picks up the displaced motion of its source")}}
 cs-u6 = PoolMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
 run = CommandListApplyExtraBones
 cs-u6 = PoolExtraMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
@@ -184,11 +185,12 @@ PoolExtraMergedSkeleton[$PoolInstanceID[{{ instance }}]] = copy PoolExtraMergedS
 [ResourceExtraMergedSkeletonOverride]
 [ResourceMergedSkeletonOverride]
 
-{%- if bone_copy and bone_copy.move_count %}
+{%- if bone_copy and (bone_copy.move_count or bone_copy.has_global_transform) %}
 
-{{note("Applies bones modified in the modified skeleton to the pooled skeleton currently bound to cs-u6")}}
-{{note("Rebuilds accumulated deformations parent-to-child from target single deformations")}}
-[CommandListApplyMovedBones]
+{{note("Applies moved bones and picked global transform object to the pooled skeleton currently bound to cs-u6")}}
+[CommandListApplyBoneModifications]
+{%- if bone_copy.move_count %}
+; [Moved bones] Rebuild accumulated deformations parent-to-child from target single deformations
 {{note("Number of modified original bones to process")}}
 x1 = {{ bone_copy.move_count }}
 {{note("Number of original bones present in merged skeleton buffer")}}
@@ -200,6 +202,18 @@ cs-t2 = ResourceBoneMoveBuffer
 cs-t3 = ResourceBoneParentOriginBuffer
 cs-t4 = ResourceBoneParentTargetBuffer
 run = CustomShaderBoneMove
+{%- endif %}
+{%- if bone_copy.has_global_transform %}
+; [Global transform] Left-multiply picked object transform onto all original bones after parent-child calculations
+{{note("Number of original bones present in merged skeleton buffer")}}
+x1 = {{ bone_copy.original_bone_count }}
+{{note("Picked object transform in game coordinates")}}
+cs-t0 = ResourceBoneGlobalTransformBuffer
+run = CustomShaderBoneGlobalTransform
+{%- endif %}
+cs-u6 = null
+
+{%- if bone_copy.move_count %}
 
 {{note("Decomposes and rebuilds deformations of modified bones in parent-to-child order")}}
 [CustomShaderBoneMove]
@@ -211,12 +225,26 @@ ds = null
 gs = null
 {{note("Single thread processes entries sequentially (parent before child)")}}
 dispatch = 1, 1, 1
-cs-u6 = null
 cs-t0 = null
 cs-t1 = null
 cs-t2 = null
 cs-t3 = null
 cs-t4 = null
+{%- endif %}
+{%- if bone_copy.has_global_transform %}
+
+{{note("Applies the global transform to all original bones in the merged skeleton bound to cs-u6")}}
+[CustomShaderBoneGlobalTransform]
+cs = Bones/BoneGlobalTransform.hlsl
+vs = null
+ps = null
+hs = null
+ds = null
+gs = null
+{{note("Single thread applies the transform to all bone entries")}}
+dispatch = 1, 1, 1
+cs-t0 = null
+{%- endif %}
 {%- endif %}
 {%- if bone_copy and bone_copy.count %}
 
@@ -231,6 +259,7 @@ x2 = {{ bone_copy.original_bone_count }}
 cs-t0 = ResourceBoneMatrixTargetBuffer
 cs-t1 = ResourceBoneCopyBuffer
 cs-t2 = ResourceBoneParentTargetBuffer
+cs-t3 = ResourceBoneGlobalTransformBuffer
 run = CustomShaderBoneCopy
 
 {{note("Fills matrices of the extra bones in the merged skeleton bound to cs-u6")}}
@@ -247,6 +276,7 @@ cs-u6 = null
 cs-t0 = null
 cs-t1 = null
 cs-t2 = null
+cs-t3 = null
 {%- endif %}
 
 ; Resources: Mod Info -------------------------

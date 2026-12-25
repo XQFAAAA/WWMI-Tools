@@ -60,7 +60,7 @@ data_models: Dict[str, DataModel] = {
 
 # Compute shaders that build extra / displaced bones of the merged skeleton
 BONE_SHADERS_PATH = Path(os.path.realpath(__file__)).parent.parent / 'templates' / 'skeleton'
-BONE_SHADER_FILES = ('BoneMove.hlsl', 'BoneCopy.hlsl')
+BONE_SHADER_FILES = ('BoneMove.hlsl', 'BoneGlobalTransform.hlsl', 'BoneCopy.hlsl')
 
 
 class ObjectMergerWWMI(ObjectMerger):
@@ -716,13 +716,12 @@ class ModExporter:
             raise ConfigError('component_collection', f'Collection "{self.cfg.component_collection.name}" is not a member of "Scene Collection"!')
         origin_armature = self.cfg.bone_copy_origin_armature
         target_armature = self.cfg.bone_copy_target_armature
-        if origin_armature is not None or target_armature is not None:
-            if origin_armature is None:
-                raise ConfigError('bone_copy_origin_armature', '骨骼复制模块需要选定原始骨架与修改骨架！')
-            if target_armature is None:
-                raise ConfigError('bone_copy_target_armature', '骨骼复制模块需要选定原始骨架与修改骨架！')
+        if origin_armature is not None and target_armature is not None:
             if self.cfg.mod_skeleton_type != 'MERGED_INSTANCE':
                 raise ConfigError('bone_copy_target_armature', '骨骼复制模块仅在 Merged Instance 骨架下生效！')
+            # The picked global transform object is applied after parent-child calculation, so the
+            # Skeleton Merger scale must stay at 1 to avoid conflicting global scales.
+            self.cfg.skeleton_scale = 1.0
 
     @staticmethod
     def _merge_shader_texture_usage(dicts):
@@ -895,6 +894,7 @@ class ModExporter:
                 mesh_scale=100,
                 mesh_rotation=(0, 0, 180),
                 mirror_mesh=self.cfg.mirror_mesh,
+                global_transform_object=self.cfg.bone_copy_global_transform,
             )
             self.buffers.update(bone_buffers)
 
@@ -954,7 +954,7 @@ class ModExporter:
             buffers=self.buffers,
             textures=self.textures,
             comment_code=self.cfg.comment_ini,
-            skeleton_scale=self.cfg.skeleton_scale,
+            skeleton_scale=1.0 if self.bone_copy_enabled else self.cfg.skeleton_scale,
             unrestricted_custom_shape_keys=self.cfg.unrestricted_custom_shape_keys,
             slot_textures=self.slot_textures if self.cfg.texture_mode in ('SLOT', 'DHASH_NG') else None,
             hash_ng_textures=self.build_hash_ng_textures() if self.cfg.texture_mode == 'HASH_NG' else None,

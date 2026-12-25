@@ -17,6 +17,14 @@ class WWMI_Settings(bpy.types.PropertyGroup):
         if self.last_error_setting_name == property_name:
             clear_error(self)
 
+    def on_update_bone_copy_armature(self, property_name):
+        self.on_update_clear_error('bone_copy_origin_armature')
+        self.on_update_clear_error('bone_copy_target_armature')
+        if self.bone_copy_origin_armature is not None and self.bone_copy_target_armature is not None:
+            # The picked object transform is applied as a global bone transform instead of the
+            # Skeleton Merger scale, which would be applied during deformation matrix collection.
+            self.skeleton_scale = 1.0
+
     def on_copy_textures_toggled(self, context):
         if self.copy_textures:
             self.export_textures = False
@@ -224,7 +232,7 @@ class WWMI_Settings(bpy.types.PropertyGroup):
         description="额外功能，非必选项。Skeleton extracted from the game, never modified. Used as the reference to detect bones moved in the target skeleton",
         type=bpy.types.Object,
         poll=lambda self, obj: obj.type == 'ARMATURE',
-        update=lambda self, context: self.on_update_clear_error('bone_copy_origin_armature'),
+        update=lambda self, context: self.on_update_bone_copy_armature('bone_copy_origin_armature'),
     ) # type: ignore
 
     bone_copy_target_armature: PointerProperty(
@@ -232,7 +240,14 @@ class WWMI_Settings(bpy.types.PropertyGroup):
         description="额外功能，非必选项。Modified skeleton. Bones named `<index> copy <source index>` are added to the merged skeleton (`553 copy 67`), bones whose rest transform differs from the origin skeleton are displaced. Leave empty to disable the module",
         type=bpy.types.Object,
         poll=lambda self, obj: obj.type == 'ARMATURE',
-        update=lambda self, context: self.on_update_clear_error('bone_copy_target_armature'),
+        update=lambda self, context: self.on_update_bone_copy_armature('bone_copy_target_armature'),
+    ) # type: ignore
+
+    bone_copy_global_transform: PointerProperty(
+        name="整体变换",
+        description="可选对象。读取该对象的物体变换作为骨骼的整体变换，在父子级形变计算完成后叠加（可使用空物体控制整体缩放/位移）",
+        type=bpy.types.Object,
+        update=lambda self, context: self.on_update_clear_error('bone_copy_global_transform'),
     ) # type: ignore
 
     apply_all_modifiers: BoolProperty(

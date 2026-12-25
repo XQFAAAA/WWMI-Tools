@@ -22,6 +22,11 @@
 // An extra bone without a copy source keeps identity single deformation and repeats its parent
 // deformation.
 //
+// When a global transform object is picked, all original bones already carry that transform when
+// this shader runs. Using the same transform as the root base keeps extra bones in the same global
+// space; the transform cancels in `source_parent_deformation^-1 * source_deformation` so the copied
+// source single deformation is still extracted correctly.
+//
 // Entries of BoneCopy.buf are sorted parent first, so a copied bone chain is processed in
 // parent-to-child order and each bone reads already rebuilt parent matrices.
 //
@@ -31,6 +36,7 @@
 Buffer<float4> BoneMatrixTarget : register(t0); // R32G32B32A32_FLOAT, 3 float4 rows of rest transform per bone
 Buffer<uint> BoneCopy : register(t1);           // R32_UINT, low 16 bits = index, high 16 bits = copy source
 Buffer<uint> BoneParentTarget : register(t2);   // R32_UINT, parent index inside the modified skeleton
+Buffer<float4> BoneGlobalTransform : register(t3); // R32G32B32A32_FLOAT, 3 rows of picked object transform
 RWBuffer<float4> MergedSkeleton : register(u6); // R32G32B32A32_FLOAT, 3 float4 rows of deformation per bone
 
 Texture1D<float4> IniParams : register(t120);
@@ -138,6 +144,7 @@ void main(uint3 thread_id : SV_DispatchThreadID)
 {
     uint entry_count = (uint)EntryCount;
     uint original_bone_count = (uint)OriginalBoneCount;
+    AffineTransform global_transform = LoadTransform(BoneGlobalTransform, 0);
 
     // Entries are sorted parent first, so extra bone parents are already rebuilt
     for (uint entry_id = 0; entry_id < entry_count; entry_id++)
@@ -151,7 +158,7 @@ void main(uint3 thread_id : SV_DispatchThreadID)
         }
 
         uint parent_index = BoneParentTarget[bone_index];
-        AffineTransform parent_deformation = IdentityTransform();
+        AffineTransform parent_deformation = global_transform;
         if (parent_index < BoneIndexLimit)
         {
             parent_deformation = LoadBone(parent_index);
@@ -164,7 +171,7 @@ void main(uint3 thread_id : SV_DispatchThreadID)
             // Decompose source accumulated deformation into source parent accumulated deformation
             // and source single deformation
             uint source_parent_index = BoneParentTarget[source_index];
-            AffineTransform source_parent_deformation = IdentityTransform();
+            AffineTransform source_parent_deformation = global_transform;
             if (source_parent_index < original_bone_count && source_parent_index < BoneIndexLimit)
             {
                 source_parent_deformation = LoadBone(source_parent_index);

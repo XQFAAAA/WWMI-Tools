@@ -182,6 +182,10 @@ class WWMI_TOOLS_PT_SIDEBAR(bpy.types.Panel):
                 row.enabled = cfg.mod_skeleton_type == 'MERGED_INSTANCE'
                 row.prop(cfg, 'bone_copy_target_armature', icon='ARMATURE_DATA')
 
+                row = add_row_with_error_handler(box, cfg, 'bone_copy_global_transform')
+                row.enabled = cfg.mod_skeleton_type == 'MERGED_INSTANCE'
+                row.prop(cfg, 'bone_copy_global_transform', icon='OBJECT_DATA')
+
             layout.separator()
 
             layout.row().prop(cfg, 'mirror_mesh')
@@ -307,7 +311,10 @@ class WWMI_TOOLS_PT_SidePanelAdvancedExport(bpy.types.Panel):
             layout.row().prop(cfg, 'fill_missing_mesh_data')
             layout.row().prop(cfg, 'unrestricted_custom_shape_keys')
             if cfg.mod_skeleton_type in ('MERGED', 'MERGED_INSTANCE'):
-                layout.row().prop(cfg, 'skeleton_scale')
+                row = layout.row()
+                row.enabled = not (cfg.bone_copy_origin_armature is not None
+                                   and cfg.bone_copy_target_armature is not None)
+                row.prop(cfg, 'skeleton_scale')
 
         layout.row().prop(cfg, 'partial_export')
 

@@ -28,6 +28,11 @@ NO_BONE = 0xFFFF
 # Tolerance used to detect bones whose rest transform differs between the two skeletons
 REST_MATRIX_TOLERANCE = 1e-4
 
+# Tolerance used to detect whether the picked global transform object is non-identity
+TRANSFORM_TOLERANCE = 1e-6
+
+IDENTITY_TRANSFORM = numpy.hstack((numpy.eye(3, dtype=numpy.float64), numpy.zeros((3, 1), dtype=numpy.float64)))
+
 
 def parse_bone_name(name: str) -> Optional[Tuple[int, Optional[int]]]:
     """Parses bone name to `(index, copy source)` pair, or None for non-indexed bones (i.e. `Root`)."""
@@ -54,6 +59,9 @@ class BoneCopyData:
     # Original bones whose target deformation differs from the game one, listed in BoneMove.buf
     # parent first
     moved_indices: List[int] = field(default_factory=list)
+    # Picked object transform expressed in game coordinates, applied after parent-child
+    # deformation calculations to all original bones (and inherited by extra bones)
+    global_transform: Optional[numpy.ndarray] = None
 
     @property
     def count(self) -> int:
@@ -62,6 +70,13 @@ class BoneCopyData:
     @property
     def move_count(self) -> int:
         return len(self.moved_indices)
+
+    @property
+    def has_global_transform(self) -> bool:
+        if self.global_transform is None:
+            return False
+        return not numpy.allclose(
+            self.global_transform, IDENTITY_TRANSFORM, rtol=0.0, atol=TRANSFORM_TOLERANCE)
 
 
 def get_original_bone_count(extracted_object: ExtractedObject) -> int:
@@ -133,6 +148,26 @@ def collect_rest_matrices(
             continue
         matrices[parsed[0]] = get_rest_matrix(bone, mesh_scale, export_transform)
     return matrices
+
+
+def get_object_global_transform(
+        transform_object,
+        mesh_scale: float,
+        export_transform: numpy.ndarray) -> numpy.ndarray:
+    """Transform of the picked object, expressed in the game coordinate space.
+
+    The object matrix acts outside the bone hierarchy, so it is not part of the rest transforms
+    used for parent-child decomposition. It is converted with the same mesh export transform
+    (including Mirror Mesh / mesh rotation / scale) and left-multiplied onto the final deformation
+    matrices of all bones after parent-child calculations.
+    """
+    world_matrix = numpy.array(transform_object.matrix_world, dtype=numpy.float64)
+    rotation = world_matrix[:3, :3]
+    translation = world_matrix[:3, 3]
+    export_inverse = numpy.linalg.inv(export_transform)
+    global_rotation = export_transform @ rotation @ export_inverse
+    global_translation = mesh_scale * (export_transform @ translation)
+    return numpy.hstack((global_rotation, global_translation.reshape(3, 1)))
 
 
 def collect_parents(armature) -> numpy.ndarray:
@@ -331,6 +366,21 @@ def build_index_buffer(values: numpy.ndarray) -> NumpyBuffer:
     return buffer
 
 
+def build_transform_buffer(matrix: numpy.ndarray) -> NumpyBuffer:
+    """Single affine transform as 3 float4 rows."""
+    layout = BufferLayout([
+        BufferSemantic(AbstractSemantic(Semantic.RawData, row), DXGIFormat.R32G32B32A32_FLOAT)
+        for row in range(3)
+    ])
+    data = numpy.zeros((1,), dtype=layout.get_numpy_type())
+    field_names = [semantic.get_name() for semantic in layout.semantics]
+    for row, field_name in enumerate(field_names):
+        data[field_name][0] = (matrix[row][0], matrix[row][1], matrix[row][2], matrix[row][3])
+    buffer = NumpyBuffer(layout)
+    buffer.set_data(data)
+    return buffer
+
+
 def pack_entries(entries: List[Tuple[int, int]]) -> numpy.ndarray:
     """`(index, source)` pairs packed as `index | source << 16`."""
     packed = numpy.zeros((len(entries),), dtype=numpy.uint32)
@@ -346,6 +396,7 @@ def build_bone_buffers(
         mesh_scale: float,
         mesh_rotation: Tuple[float, ...] = (0.0, 0.0, 0.0),
         mirror_mesh: bool = False,
+        global_transform_object=None,
 ) -> Tuple[Dict[str, NumpyBuffer], BoneCopyData]:
     """Builds the bone module buffers from the origin and target skeletons.
 
@@ -369,6 +420,8 @@ def build_bone_buffers(
     BoneParentTarget (uint per bone):      parent index inside the modified skeleton.
     BoneMove   (packed index/source):      affected original bones, parent before children (source = index).
     BoneCopy   (packed index/source):      extra bones, parent before children, 0xFFFF for no source.
+    BoneGlobalTransform (3x float4):       optional picked object transform in game coordinates,
+                                           applied after all parent-child calculations.
 
     Missing bones are written as identity transforms, so a buffer entry that is never read can't
     produce a degenerate matrix.
@@ -383,14 +436,21 @@ def build_bone_buffers(
     target_parents = collect_parents(target_armature)
     moved_indices = collect_affected_bones(
         origin_matrices, target_matrices, origin_parents, target_parents, original_bone_count)
+    if global_transform_object is not None:
+        global_transform = get_object_global_transform(
+            global_transform_object, mesh_scale, export_transform)
+    else:
+        global_transform = IDENTITY_TRANSFORM.copy()
+    has_global_transform = not numpy.allclose(
+        global_transform, IDENTITY_TRANSFORM, rtol=0.0, atol=TRANSFORM_TOLERANCE)
 
     entries = [entry for index, entry in sorted(bones.items()) if index >= original_bone_count]
     entries = sort_entries_parent_first(entries, target_parents)
 
-    if len(entries) == 0 and len(moved_indices) == 0:
+    if len(entries) == 0 and len(moved_indices) == 0 and not has_global_transform:
         raise ConfigError('bone_copy_target_armature',
                           f'骨架 `{target_armature.name}` 中既没有索引大于等于 {original_bone_count} 的额外骨骼，'
-                          f'也没有与原骨架摆放松弛位置不同的骨骼\n'
+                          f'也没有与原骨架摆放松弛位置不同的骨骼，且「整体变换」对象为空或变换为单位矩阵\n'
                           f'额外骨骼名称格式为 `553 copy 67`（复制 67 号骨骼的运动）或 `553`（仅位移）')
 
     buffers = {
@@ -398,6 +458,7 @@ def build_bone_buffers(
         'BoneMatrixTarget': build_matrix_buffer(target_matrices),
         'BoneParentOrigin': build_index_buffer(origin_parents),
         'BoneParentTarget': build_index_buffer(target_parents),
+        'BoneGlobalTransform': build_transform_buffer(global_transform),
     }
 
     if len(moved_indices) > 0:
@@ -407,8 +468,12 @@ def build_bone_buffers(
         buffers['BoneCopy'] = build_index_buffer(
             pack_entries([(entry.index, NO_BONE if entry.source is None else entry.source) for entry in entries]))
 
+    global_info = ' with global object transform' if has_global_transform else ''
     print(f'Bone copy module: {len(entries)} extra bone(s), {len(moved_indices)} affected original bone(s), '
-          f'{original_bone_count} original bone(s)')
+          f'{original_bone_count} original bone(s){global_info}')
 
     return buffers, BoneCopyData(
-        original_bone_count=original_bone_count, entries=entries, moved_indices=moved_indices)
+        original_bone_count=original_bone_count,
+        entries=entries,
+        moved_indices=moved_indices,
+        global_transform=global_transform)
