@@ -237,7 +237,7 @@ class WWMI_Settings(bpy.types.PropertyGroup):
 
     bone_copy_target_armature: PointerProperty(
         name="Target Skeleton",
-        description="额外功能，非必选项。Modified skeleton. Bones named `<index> copy <source index>` are added to the merged skeleton (`553 copy 67`), bones whose rest transform differs from the origin skeleton are displaced. Leave empty to disable the module",
+        description="额外功能，非必选项。Modified skeleton. Bones beyond the original skeleton range are extra bones and get indices assigned automatically (names can be arbitrary like `extra-a`; names ending with `copy <source index>` repeat that original bone's motion, legacy names like `553 copy 67` are also accepted with the leading index ignored). Bones whose rest transform differs from the origin skeleton are displaced. Leave empty to disable the module",
         type=bpy.types.Object,
         poll=lambda self, obj: obj.type == 'ARMATURE',
         update=lambda self, context: self.on_update_bone_copy_armature('bone_copy_target_armature'),

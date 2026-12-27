@@ -17,7 +17,7 @@ from ..migoto_io.blender_tools.vertex_groups import fill_gaps_in_vertex_groups
 
 from ..extract_frame_data.metadata_format import ExtractedObject
 
-from .bone_copy import parse_bone_name
+from .bone_copy import build_extra_bone_index_map, parse_original_bone_index
 
 
 class SkeletonType(Enum):
@@ -78,25 +78,6 @@ class MergedObject:
     blend_remap_count: int = 0
 
 
-def is_extra_bone_vertex_group(vg, total_vg_count: int) -> bool:
-    """Checks if VG belongs to an extra bone (bone copy / bone displacement) of the merged skeleton."""
-    if 'ignore' in vg.name.lower():
-        return False
-    parsed = parse_bone_name(vg.name)
-    if parsed is None:
-        return False
-    index, source = parsed
-    return source is not None or index >= total_vg_count
-
-
-def verify_extra_bone_vertex_group(obj, vg, index: int, total_vg_count: int):
-    """Extra bones are addressed by the bone index stored in the VG name, so it must be in range."""
-    if index < total_vg_count:
-        raise ConfigError('bone_copy_target_armature',
-                          f'`{obj.name}` 中的顶点组 `{vg.name}` 使用了原骨架范围内的索引\n'
-                          f'复制/位移骨骼的索引必须大于等于 {total_vg_count}')
-
-
 @dataclass
 class ObjectMerger:
     # Input
@@ -120,12 +101,16 @@ class ObjectMerger:
     # Optional per-component UV layer name to calculate tangents from when `bake_tangent_data`
     # is enabled ({component_id: uv_layer_name})
     tangent_uv_map: Optional[Dict[int, str]] = None
-    # If enabled, vertex groups of the extra bones (i.e. `553 copy 67`) are kept in the merged
-    # object instead of being discarded, so their weights reference the indices filled by the
-    # BoneCopy compute shader at runtime
+    # If enabled, vertex groups of the extra bones (arbitrary names, `553` or `553 copy 67`) are
+    # kept in the merged object instead of being discarded, so their weights reference the indices
+    # filled by the BoneCopy compute shader at runtime
     keep_extra_bone_vertex_groups: bool = False
+    # Target armature used to collect extra bones and validate extra bone vertex groups
+    extra_bone_armature: Optional[bpy.types.Object] = None
     # Output
     merged_object: MergedObject = field(init=False)
+    # Unified extra bone name -> auto-assigned bone index, collected across all components
+    extra_bone_indices: Dict[str, int] = field(init=False, default_factory=dict)
     # VG id of an extra bone in the merged object -> bone index stored in its name, only filled
     # when the two differ (blend indices are written with the VG id, so it has to be remapped)
     vertex_group_map: Dict[int, int] = field(init=False, default_factory=dict)
@@ -172,11 +157,10 @@ class ObjectMerger:
 
     @staticmethod
     def get_component_id_from_collection(collection_name):
-        """Component id taken from the first number in the Components sub-collection name."""
+        """Component id taken from the first number in the Components sub-collection name, or None if the name has no component id."""
         match = re.search(r'\d+', collection_name)
         if match is None:
-            raise ConfigError('component_from_collections',
-                              f'Sub-collection "{collection_name}" of the Components collection must contain a component id in its name (like `C0` or `Component 0`)!')
+            return None
         return int(match.group())
 
     def collect_object_component_ids(self, component_pattern):
@@ -200,6 +184,9 @@ class ObjectMerger:
             if self.ignore_hidden_collections and not collection_is_visible(sub_collection):
                 continue
             component_id = self.get_component_id_from_collection(sub_collection.name)
+            if component_id is None:
+                # Non-component sub-collections are ignored, their objects keep the object name matching
+                continue
             nested_collections = [collection for collection in sub_collection.children_recursive 
                                   if not (self.ignore_hidden_collections and not collection_is_visible(collection))]
             for collection in [sub_collection] + nested_collections:
@@ -297,46 +284,71 @@ class ObjectMerger:
         pass
 
     def finalize_temp_objects_data(self):
+        total_vg_count = sum([component.vg_count for component in self.extracted_object.components])
+        extra_vg_names = set()
+
+        # First pass: drop ignored / unwanted groups and collect extra bone VG names of every object
         for component_id, component in enumerate(self.components):
             for temp_object in component.objects:
                 temp_obj = temp_object.object
-                # Handle Vertex Groups
-                vertex_groups = get_vertex_groups(temp_obj)
-                # Fill gaps in Vertex Groups list based on VG names (i.e. add group '1' between '0' and '2' if it's missing)
                 if self.add_missing_vertex_groups:
-                    fill_gaps_in_vertex_groups(self.context, temp_obj, internal_call=True)
-                # Remove ignored or unexpected vertex groups
+                    ignore_predicate = None
+                    if self.keep_extra_bone_vertex_groups and self.skeleton_type == SkeletonType.Merged:
+                        ignore_predicate = lambda name: parse_original_bone_index(name, total_vg_count) is None
+                    fill_gaps_in_vertex_groups(
+                        self.context, temp_obj, internal_call=True, ignore_predicate=ignore_predicate)
+                vertex_groups = list(get_vertex_groups(temp_obj))
                 if self.skeleton_type == SkeletonType.Merged:
-                    # Exclude VGs with 'ignore' tag or with higher VG id than total VG count from Metadata.ini
-                    total_vg_count = sum([component.vg_count for component in self.extracted_object.components])
                     ignore_list = []
                     for vg in vertex_groups:
-                        if self.keep_extra_bone_vertex_groups and is_extra_bone_vertex_group(vg, total_vg_count):
-                            continue
-                        if 'ignore' in vg.name.lower() or vg.index >= total_vg_count:
+                        if 'ignore' in vg.name.lower():
                             ignore_list.append(vg)
+                            continue
+                        if parse_original_bone_index(vg.name, total_vg_count) is not None:
+                            continue
+                        if self.keep_extra_bone_vertex_groups:
+                            extra_vg_names.add(vg.name)
+                            continue
+                        ignore_list.append(vg)
                 elif self.skeleton_type == SkeletonType.PerComponent:
-                    # Exclude VGs with 'ignore' tag or with higher id VG count from Metadata.ini for current component
                     extracted_component = self.extracted_object.components[component_id]
-                    total_vg_count = len(extracted_component.vg_map)
-                    ignore_list = [vg for vg in vertex_groups if 'ignore' in vg.name.lower() or vg.index >= total_vg_count]
+                    total_vg_count_component = len(extracted_component.vg_map)
+                    ignore_list = [vg for vg in vertex_groups
+                                   if 'ignore' in vg.name.lower() or vg.index >= total_vg_count_component]
                 remove_vertex_groups(temp_obj, ignore_list)
-                # Extra bone VGs are addressed by the bone index stored in their name, which is
-                # allowed to differ from the VG id (fixed by remapping exported blend indices)
-                if self.keep_extra_bone_vertex_groups and self.skeleton_type == SkeletonType.Merged:
+
+        # Collect all extra bones of all components first, then assign one unified index per name
+        if self.keep_extra_bone_vertex_groups and self.skeleton_type == SkeletonType.Merged:
+            self.extra_bone_indices = build_extra_bone_index_map(
+                self.extra_bone_armature, total_vg_count, extra_vg_names)
+
+        # Second pass: rename VGs to canonical bone index names so joining merges equal bones
+        # across components regardless of their original vertex group order
+        for component_id, component in enumerate(self.components):
+            for temp_object in component.objects:
+                temp_obj = temp_object.object
+                names_by_index = {}
+                if self.skeleton_type == SkeletonType.Merged:
                     for vg in get_vertex_groups(temp_obj):
-                        parsed = parse_bone_name(vg.name)
-                        if parsed is None:
-                            continue
-                        index, source = parsed
-                        if source is None and index < total_vg_count:
-                            continue
-                        verify_extra_bone_vertex_group(temp_obj, vg, index, total_vg_count)
-                        if vg.index != index:
-                            self.vertex_group_map[vg.index] = index
-                # Rename VGs to their indicies to merge ones of different components together
+                        original_index = parse_original_bone_index(vg.name, total_vg_count)
+                        if original_index is not None:
+                            names_by_index[vg.index] = str(original_index)
+                        elif self.keep_extra_bone_vertex_groups:
+                            extra_index = self.extra_bone_indices.get(vg.name)
+                            names_by_index[vg.index] = str(extra_index if extra_index is not None else vg.index)
+                        else:
+                            names_by_index[vg.index] = str(vg.index)
+                else:
+                    for vg in get_vertex_groups(temp_obj):
+                        names_by_index[vg.index] = str(vg.index)
+
+                # Rename via temporary unique names to avoid collisions while swapping names
+                for position, vg in enumerate(get_vertex_groups(temp_obj)):
+                    vg.name = f'__bone_vg_tmp_{position}__'
                 for vg in get_vertex_groups(temp_obj):
-                    vg.name = str(vg.index)
+                    name = names_by_index.get(vg.index)
+                    if name is not None:
+                        vg.name = name
 
     def finalize_temp_objects_stats(self):
         index_offset = 0
@@ -413,6 +425,18 @@ class ObjectMerger:
             shapekeys=MergedObjectShapeKeys(),
             skeleton_type=self.skeleton_type,
         )
+
+        # After join, canonical numeric VG names are the target bone indices; final VG ids can
+        # differ (extra bone groups start at the next free Blender VG id), remap them on export
+        self.vertex_group_map = {}
+        if self.keep_extra_bone_vertex_groups and self.skeleton_type == SkeletonType.Merged:
+            for vg in get_vertex_groups(obj):
+                try:
+                    bone_index = int(vg.name)
+                except ValueError:
+                    continue
+                if vg.index != bone_index:
+                    self.vertex_group_map[vg.index] = bone_index
 
         if vertex_count != self.merged_object.vertex_count:
             raise ValueError('vertex_count mismatch between merged object and its components')

@@ -602,6 +602,8 @@ class ModExporter:
     bone_copy: Optional[BoneCopyData] = None
     # VG id of an extra bone in the merged object -> bone index stored in its name
     vertex_group_map: Dict[int, int] = {}
+    # Unified extra bone name -> auto-assigned bone index collected across all components
+    extra_bone_indices: Dict[str, int] = {}
 
     def __init__(self, context, cfg, excluded_buffers: List[str]):
         self.context = context
@@ -825,11 +827,13 @@ class ModExporter:
             bake_tangent_data=self.cfg.tangent_source in ('ACTIVE_UV', 'OBJECT_SOURCES'),
             tangent_uv_map=self.tangent_uv_map,
             keep_extra_bone_vertex_groups=self.bone_copy_enabled,
+            extra_bone_armature=self.cfg.bone_copy_target_armature if self.bone_copy_enabled else None,
             texture_mode=self.cfg.texture_mode,
             shader_texture_usage=shader_texture_usage,
         )
         self.merged_object = object_merger.merged_object
         self.vertex_group_map = object_merger.vertex_group_map
+        self.extra_bone_indices = object_merger.extra_bone_indices
 
         # Collect slot_textures and slot_warnings from object_merger
         if not self.cfg.partial_export and self.cfg.texture_mode in ('SLOT', 'HASH_NG', 'DHASH_NG'):
@@ -895,6 +899,7 @@ class ModExporter:
                 mesh_rotation=(0, 0, 180),
                 mirror_mesh=self.cfg.mirror_mesh,
                 global_transform_object=self.cfg.bone_copy_global_transform,
+                extra_bone_indices=self.extra_bone_indices,
             )
             self.buffers.update(bone_buffers)
 

@@ -17,10 +17,13 @@ from ..extract_frame_data.metadata_format import ExtractedObject
 # Extra bones are addressed by the merged skeleton buffer, which holds up to 1024 bones
 BONE_INDEX_LIMIT = 1024
 
-# Bone name formats understood by the module:
-#   `<index>`            - original game bone
-#   `<index> copy <src>` - extra bone that repeats the motion of `<src>` bone at its own position
-BONE_NAME_PATTERN = re.compile(r'^\s*(\d+)\s*(?:copy\s*(\d+))?\s*$', re.IGNORECASE)
+# Original game bones are named by their index (`0`, `1`, ...). Every other bone in the target
+# armature is an extra bone and gets its merged skeleton index assigned automatically. An extra
+# bone whose name ends with `copy <src>` repeats the motion of original bone `<src>`; the leading
+# legacy index in names like `553 copy 400` is ignored.
+PLAIN_BONE_NAME_PATTERN = re.compile(r'^\s*(\d+)\s*$')
+LEGACY_COPY_PATTERN = re.compile(r'^\s*(\d+)\s*copy\s*(\d+)\s*$', re.IGNORECASE)
+COPY_SUFFIX_PATTERN = re.compile(r'(?:^|\s)copy\s*(\d+)\s*$', re.IGNORECASE)
 
 # Value that marks missing parent / missing copy source in the exported buffers
 NO_BONE = 0xFFFF
@@ -34,14 +37,91 @@ TRANSFORM_TOLERANCE = 1e-6
 IDENTITY_TRANSFORM = numpy.hstack((numpy.eye(3, dtype=numpy.float64), numpy.zeros((3, 1), dtype=numpy.float64)))
 
 
-def parse_bone_name(name: str) -> Optional[Tuple[int, Optional[int]]]:
-    """Parses bone name to `(index, copy source)` pair, or None for non-indexed bones (i.e. `Root`)."""
-    match = BONE_NAME_PATTERN.match(name)
+def parse_original_bone_index(name: str, original_bone_count: int) -> Optional[int]:
+    """Index of an original game bone, or None for extra / non-indexed bones."""
+    match = PLAIN_BONE_NAME_PATTERN.match(name)
     if match is None:
         return None
     index = int(match.group(1))
-    source = int(match.group(2)) if match.group(2) is not None else None
-    return index, source
+    if index < 0 or index >= original_bone_count:
+        return None
+    return index
+
+
+def parse_extra_bone_copy_source(name: str) -> Optional[int]:
+    """Copy source index of an extra bone, or None when the bone has no copy relation."""
+    match = LEGACY_COPY_PATTERN.match(name)
+    if match is not None:
+        return int(match.group(2))
+    match = COPY_SUFFIX_PATTERN.search(name)
+    if match is not None:
+        return int(match.group(1))
+    return None
+
+
+def is_legacy_extra_bone_name(name: str, original_bone_count: int) -> bool:
+    """Whether a target bone name uses the old extra bone naming (`553` / `553 copy 400`)."""
+    match = PLAIN_BONE_NAME_PATTERN.match(name)
+    if match is not None:
+        return int(match.group(1)) >= original_bone_count
+    return parse_extra_bone_copy_source(name) is not None
+
+
+def build_extra_bone_index_map(
+        target_armature,
+        original_bone_count: int,
+        referenced_names=None) -> Dict[str, int]:
+    """Assigns merged skeleton indices to extra bones, independent of names and VG order.
+
+    Extra bones are collected across all components first (`referenced_names` are the extra bone
+    vertex group names found in every source object) and then sorted by name, so components with
+    different vertex group orders always refer to the same bone index. Legacy extra bones of the
+    target armature (`553`, `553 copy 400`) are included even when no vertex group references them.
+    """
+    include_all_extras = referenced_names is None
+    referenced = set(referenced_names or ())
+    candidates = set()
+
+    if target_armature is not None:
+        target_bone_names = set()
+        for bone in target_armature.data.bones:
+            target_bone_names.add(bone.name)
+            if parse_original_bone_index(bone.name, original_bone_count) is not None:
+                continue
+            if (include_all_extras
+                    or bone.name in referenced
+                    or is_legacy_extra_bone_name(bone.name, original_bone_count)):
+                candidates.add(bone.name)
+
+        missing = sorted(name for name in referenced if name not in target_bone_names)
+        if missing:
+            raise ConfigError('bone_copy_target_armature',
+                              f'顶点组 `{missing[0]}` 对应的额外骨骼在骨架 `{target_armature.name}` 中不存在\n'
+                              f'额外骨骼与顶点组必须使用相同的名称')
+
+        # Include non-original ancestor helper bones so an extra bone chain still inherits the
+        # accumulated deformation of its original ancestor
+        bones_by_name = {bone.name: bone for bone in target_armature.data.bones}
+        pending = list(candidates)
+        while pending:
+            bone = bones_by_name.get(pending.pop())
+            if bone is None or bone.parent is None:
+                continue
+            parent = bone.parent
+            if parse_original_bone_index(parent.name, original_bone_count) is not None:
+                continue
+            if parent.name not in candidates:
+                candidates.add(parent.name)
+                pending.append(parent.name)
+    else:
+        candidates.update(referenced)
+
+    ordered_names = sorted(candidates)
+    if original_bone_count + len(ordered_names) > BONE_INDEX_LIMIT:
+        raise ConfigError('bone_copy_target_armature',
+                          f'额外骨骼数量 {len(ordered_names)} 超出合并骨架骨骼上限 '
+                          f'{BONE_INDEX_LIMIT}（原骨架占用 {original_bone_count} 个）')
+    return {name: original_bone_count + offset for offset, name in enumerate(ordered_names)}
 
 
 @dataclass
@@ -88,24 +168,6 @@ def get_original_bone_count(extracted_object: ExtractedObject) -> int:
     return sum([component.vg_count for component in extracted_object.components])
 
 
-def get_bone_index(bone) -> Optional[int]:
-    """Bone index stored in the bone name, or None for non-indexed bones (i.e. `Root`)."""
-    if bone is None:
-        return None
-    parsed = parse_bone_name(bone.name)
-    if parsed is None:
-        return None
-    return parsed[0]
-
-
-def get_bone_parent(bone) -> int:
-    """Index of the bone parent, NO_BONE for non-indexed parents (i.e. `Root`) and for root bones."""
-    parent_index = get_bone_index(bone.parent)
-    if parent_index is None or parent_index >= BONE_INDEX_LIMIT:
-        return NO_BONE
-    return parent_index
-
-
 def get_mesh_export_transform(mesh_rotation: Tuple[float, ...], mirror_mesh: bool) -> numpy.ndarray:
     """Rotation part of the coordinate transform applied to exported mesh vertices.
 
@@ -138,15 +200,19 @@ def get_rest_matrix(bone, mesh_scale: float, export_transform: Optional[numpy.nd
 
 def collect_rest_matrices(
         armature,
+        original_bone_count: int,
         mesh_scale: float,
-        export_transform: Optional[numpy.ndarray] = None) -> Dict[int, numpy.ndarray]:
+        export_transform: Optional[numpy.ndarray] = None,
+        extra_bone_indices: Optional[Dict[str, int]] = None) -> Dict[int, numpy.ndarray]:
     """Maps bone index to its rest transform, as authored in the given skeleton."""
     matrices: Dict[int, numpy.ndarray] = {}
     for bone in armature.data.bones:
-        parsed = parse_bone_name(bone.name)
-        if parsed is None:
+        index = parse_original_bone_index(bone.name, original_bone_count)
+        if index is None and extra_bone_indices is not None:
+            index = extra_bone_indices.get(bone.name)
+        if index is None:
             continue
-        matrices[parsed[0]] = get_rest_matrix(bone, mesh_scale, export_transform)
+        matrices[index] = get_rest_matrix(bone, mesh_scale, export_transform)
     return matrices
 
 
@@ -170,21 +236,46 @@ def get_object_global_transform(
     return numpy.hstack((global_rotation, global_translation.reshape(3, 1)))
 
 
-def collect_parents(armature) -> numpy.ndarray:
+def collect_parents(
+        armature,
+        original_bone_count: int,
+        extra_bone_indices: Optional[Dict[str, int]] = None) -> numpy.ndarray:
     parents = numpy.full((BONE_INDEX_LIMIT,), NO_BONE, dtype=numpy.uint32)
+    name_to_index: Dict[str, int] = {}
+    original_indices = set()
+
     for bone in armature.data.bones:
-        index = get_bone_index(bone)
+        index = parse_original_bone_index(bone.name, original_bone_count)
+        if index is not None:
+            name_to_index[bone.name] = index
+            original_indices.add(index)
+        elif extra_bone_indices is not None:
+            extra_index = extra_bone_indices.get(bone.name)
+            if extra_index is not None:
+                name_to_index[bone.name] = extra_index
+
+    for bone in armature.data.bones:
+        index = name_to_index.get(bone.name)
         if index is None or index >= BONE_INDEX_LIMIT:
             continue
-        parents[index] = get_bone_parent(bone)
+        parent = bone.parent
+        if parent is None:
+            parents[index] = NO_BONE
+            continue
+        if index in original_indices:
+            # Original bones only follow original parents; non-indexed / extra parents stay ignored
+            parent_index = parse_original_bone_index(parent.name, original_bone_count)
+        else:
+            parent_index = name_to_index.get(parent.name)
+        parents[index] = NO_BONE if parent_index is None else parent_index
     return parents
 
 
-def verify_copy_bone(entry: BoneCopyEntry, bones: Dict[int, BoneCopyEntry], original_bone_count: int):
+def verify_copy_bone(entry: BoneCopyEntry, original_bone_indices, original_bone_count: int):
     """Copied bone repeats the motion of its source bone, so the source must be an original bone."""
-    if entry.source not in bones:
+    if entry.source not in original_bone_indices:
         raise ConfigError('bone_copy_target_armature',
-                          f'骨骼 `{entry.name}` 复制自 {entry.source}，但骨架中找不到该索引的骨骼')
+                          f'骨骼 `{entry.name}` 复制自 {entry.source}，但骨架中找不到该索引的原骨骼')
 
     if entry.source >= original_bone_count:
         raise ConfigError('bone_copy_target_armature',
@@ -192,37 +283,34 @@ def verify_copy_bone(entry: BoneCopyEntry, bones: Dict[int, BoneCopyEntry], orig
                           f'复制源必须是原骨架中真实存在的骨骼')
 
 
-def collect_bones(target_armature, original_bone_count: int) -> Dict[int, BoneCopyEntry]:
-    """Maps bone index to its entry, validating names, limits, duplicates and copy sources."""
-    bones: Dict[int, BoneCopyEntry] = {}
-
+def collect_extra_bones(
+        target_armature,
+        original_bone_count: int,
+        extra_bone_indices: Dict[str, int]) -> List[BoneCopyEntry]:
+    """Extra bones of the target armature using the unified auto-assigned indices."""
+    original_bone_indices = set()
     for bone in target_armature.data.bones:
-        parsed = parse_bone_name(bone.name)
-        if parsed is None:
+        index = parse_original_bone_index(bone.name, original_bone_count)
+        if index is not None:
+            original_bone_indices.add(index)
+
+    entries: List[BoneCopyEntry] = []
+    for bone in target_armature.data.bones:
+        if parse_original_bone_index(bone.name, original_bone_count) is not None:
             continue
+        index = extra_bone_indices.get(bone.name)
+        if index is None:
+            continue
+        entries.append(BoneCopyEntry(
+            index=index,
+            source=parse_extra_bone_copy_source(bone.name),
+            name=bone.name))
 
-        index, source = parsed
-        if index >= BONE_INDEX_LIMIT:
-            raise ConfigError('bone_copy_target_armature',
-                              f'骨骼索引 {index} 超出上限 0-{BONE_INDEX_LIMIT - 1}（骨骼 `{bone.name}`）')
-
-        if index in bones:
-            raise ConfigError('bone_copy_target_armature',
-                              f'骨骼索引 {index} 重复：`{bones[index].name}` 与 `{bone.name}`\n'
-                              f'骨骼名称中的数字必须是唯一的索引号')
-
-        if index < original_bone_count and source is not None:
-            raise ConfigError('bone_copy_target_armature',
-                              f'骨骼 `{bone.name}` 的索引 {index} 位于原骨架范围 0-{original_bone_count - 1} 内，不能作为复制骨骼\n'
-                              f'复制骨骼的索引必须大于等于 {original_bone_count}')
-
-        bones[index] = BoneCopyEntry(index=index, source=source, name=bone.name)
-
-    for entry in bones.values():
+    for entry in entries:
         if entry.source is not None:
-            verify_copy_bone(entry, bones, original_bone_count)
+            verify_copy_bone(entry, original_bone_indices, original_bone_count)
 
-    return bones
+    return entries
 
 
 def sort_bones_parent_first(
@@ -397,6 +485,7 @@ def build_bone_buffers(
         mesh_rotation: Tuple[float, ...] = (0.0, 0.0, 0.0),
         mirror_mesh: bool = False,
         global_transform_object=None,
+        extra_bone_indices: Optional[Dict[str, int]] = None,
 ) -> Tuple[Dict[str, NumpyBuffer], BoneCopyData]:
     """Builds the bone module buffers from the origin and target skeletons.
 
@@ -427,13 +516,16 @@ def build_bone_buffers(
     produce a degenerate matrix.
     """
     original_bone_count = get_original_bone_count(extracted_object)
-    bones = collect_bones(target_armature, original_bone_count)
+    if extra_bone_indices is None:
+        extra_bone_indices = build_extra_bone_index_map(target_armature, original_bone_count)
+    entries = collect_extra_bones(target_armature, original_bone_count, extra_bone_indices)
 
     export_transform = get_mesh_export_transform(mesh_rotation, mirror_mesh)
-    origin_matrices = collect_rest_matrices(origin_armature, mesh_scale, export_transform)
-    target_matrices = collect_rest_matrices(target_armature, mesh_scale, export_transform)
-    origin_parents = collect_parents(origin_armature)
-    target_parents = collect_parents(target_armature)
+    origin_matrices = collect_rest_matrices(origin_armature, original_bone_count, mesh_scale, export_transform)
+    target_matrices = collect_rest_matrices(
+        target_armature, original_bone_count, mesh_scale, export_transform, extra_bone_indices)
+    origin_parents = collect_parents(origin_armature, original_bone_count)
+    target_parents = collect_parents(target_armature, original_bone_count, extra_bone_indices)
     moved_indices = collect_affected_bones(
         origin_matrices, target_matrices, origin_parents, target_parents, original_bone_count)
     if global_transform_object is not None:
@@ -444,14 +536,13 @@ def build_bone_buffers(
     has_global_transform = not numpy.allclose(
         global_transform, IDENTITY_TRANSFORM, rtol=0.0, atol=TRANSFORM_TOLERANCE)
 
-    entries = [entry for index, entry in sorted(bones.items()) if index >= original_bone_count]
     entries = sort_entries_parent_first(entries, target_parents)
 
     if len(entries) == 0 and len(moved_indices) == 0 and not has_global_transform:
         raise ConfigError('bone_copy_target_armature',
-                          f'骨架 `{target_armature.name}` 中既没有索引大于等于 {original_bone_count} 的额外骨骼，'
+                          f'骨架 `{target_armature.name}` 中既没有超出原骨架范围的额外骨骼，'
                           f'也没有与原骨架摆放松弛位置不同的骨骼，且「整体变换」对象为空或变换为单位矩阵\n'
-                          f'额外骨骼名称格式为 `553 copy 67`（复制 67 号骨骼的运动）或 `553`（仅位移）')
+                          f'额外骨骼可使用任意名称（如 `extra-a`），名称以 `copy 67` 结尾时复制 67 号原骨骼的运动')
 
     buffers = {
         'BoneMatrixOrigin': build_matrix_buffer(origin_matrices),

@@ -34,7 +34,7 @@ def remove_unused_vertex_groups(context, obj):
 
 vg_id_pattern = re.compile(r"^\s*(\d+).*")
 
-def fill_gaps_in_vertex_groups(context, obj, internal_call = False):
+def fill_gaps_in_vertex_groups(context, obj, internal_call = False, ignore_predicate = None):
     """
     Fills empty spots in list of VGs with conventional names (ones that start with numeric IDs)
     Example: [0, 3, 4, 6] transforms to [0, 1, 2, 3, 4, 5, 6]
@@ -42,8 +42,16 @@ def fill_gaps_in_vertex_groups(context, obj, internal_call = False):
 
     with OpenObject(context, obj) as obj:
 
-        vg_ids = [vg_id_pattern.findall(vg.name) for vg in obj.vertex_groups if 'ignore' not in vg.name.lower()]
-        vg_ids = [int(vg_id[0]) if vg_id else -1 for vg_id in vg_ids]
+        vg_entries = []
+        for vg in obj.vertex_groups:
+            if 'ignore' in vg.name.lower():
+                continue
+            if ignore_predicate is not None and ignore_predicate(vg.name):
+                continue
+            match = vg_id_pattern.match(vg.name)
+            vg_entries.append((vg.name, int(match.group(1)) if match else -1))
+
+        vg_ids = [vg_id for _, vg_id in vg_entries]
         
         if len(vg_ids) == 0:
             return
@@ -58,17 +66,18 @@ def fill_gaps_in_vertex_groups(context, obj, internal_call = False):
 
         # Ensure abscence of VGs without numeric IDs sharing indices with missing IDs we're about to add
         if -1 in vg_ids:
+            bad_name = vg_entries[vg_ids.index(-1)][0]
             if internal_call:
                 raise ValueError(dedent(f"""
                     Vertex Group names of object `{obj.name.removeprefix('TEMP_')}` are ambigous!
-                    VG `{obj.vertex_groups[vg_ids.index(-1)].name}` is located among VGs with numeric IDs!
+                    VG `{bad_name}` is located among VGs with numeric IDs!
                     Make sure that either all or none VG names start with numeric IDs.
                     Alternatively, disable `Add Missing Vertex Groups` in `Advanced` tab.
                 """))
             else:
                 raise ValueError(dedent(f"""
                     Vertex Group names of object `{obj.name}` are ambigous!
-                    VG `{obj.vertex_groups[vg_ids.index(-1)].name}` is located among VGs with numeric IDs!
+                    VG `{bad_name}` is located among VGs with numeric IDs!
                     Make sure that either all or none VG names start with numeric IDs.
                 """))
 
