@@ -78,7 +78,7 @@ ResourceTexture{{ switch.identifier }} = ref ResourceTexture{{ switch.inputs[0] 
 [PoolInstanceID]
 pool_size = {{ cfg.mod_merged_instance_count }}
 pool_index_type = fifo
-pool_variable_default_value = 0
+pool_variable_default_value = -1
 {%- for component in extracted_object.components %}
 {{note("Stores skeleton merge status of Component %d per instance (indexed by $instance_id):" | format(loop.index0))}}
 {{note("0 - neither regular nor special skeleton bones data was collected for this component")}}
@@ -147,24 +147,17 @@ $last_instance_id = $instance_id
 {%- for component in extracted_object.components %}
 $PoolMergeStatus_{{ loop.index0 }}[*] = 0
 {%- endfor %}
-{%- if bone_copy %}
+{%- if bone_copy and (bone_copy.move_count or bone_copy.has_global_transform or bone_copy.count) %}
 {{note("Apply moved bones, global transform and extra bones of the pooled skeletons merged in previous frame")}}
 {{note("Must run before the copies below, since compute shader can only write into the RW pool buffers")}}
 {%- for instance in range(cfg.mod_merged_instance_count) %}
-{%- if bone_copy.move_count or bone_copy.has_global_transform %}
-{{note("Apply moved bones and picked global transform object in a single command list")}}
-cs-u6 = PoolMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
-run = CommandListApplyBoneModifications
-cs-u6 = PoolExtraMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
-run = CommandListApplyBoneModifications
-{%- endif %}
-{%- if bone_copy.count %}
-{{note("Extra bones run after moved bones and global transform, so a copy picks up the displaced motion of its source")}}
-cs-u6 = PoolMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
-run = CommandListApplyExtraBones
-cs-u6 = PoolExtraMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
-run = CommandListApplyExtraBones
-{%- endif %}
+if $PoolInstanceID[{{ instance }}] != -1
+    {{note("Apply skeleton modifications to the pooled skeleton of pool slot %d" | format(instance))}}
+    cs-u6 = PoolMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
+    run = CommandListApplySkeletonModifications
+    cs-u6 = PoolExtraMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
+    run = CommandListApplySkeletonModifications
+endif
 {%- endfor %}
 {%- endif %}
 {{note("Copy skeleton merged in previous frame to new buffer so we could force it to vs-cb4 slot")}}
@@ -173,22 +166,26 @@ ResourceMergedSkeleton = copy ResourceMergedSkeletonRW
 {{note("Yes, skeletons in vs-cb3 and vs-cb4 are slightly different, so we need to merge both for AA and outlines to work correctly")}}
 ResourceExtraMergedSkeleton = copy ResourceExtraMergedSkeletonRW
 {%- for instance in range(cfg.mod_merged_instance_count) %}
-{{note("Copy pooled skeleton of pool slot %d merged in previous frame so it could be forced to vs-cb slots" | format(instance))}}
-PoolMergedSkeleton[$PoolInstanceID[{{ instance }}]] = copy PoolMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
+if $PoolInstanceID[{{ instance }}] != -1
+    {{note("Copy pooled skeleton of pool slot %d merged in previous frame so it could be forced to vs-cb slots" | format(instance))}}
+    PoolMergedSkeleton[$PoolInstanceID[{{ instance }}]] = copy PoolMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
+endif
 {%- endfor %}
 {%- for instance in range(cfg.mod_merged_instance_count) %}
-{{note("Copy pooled extra skeleton of pool slot %d merged in previous frame so it could be forced to vs-cb slots" | format(instance))}}
-PoolExtraMergedSkeleton[$PoolInstanceID[{{ instance }}]] = copy PoolExtraMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
+if $PoolInstanceID[{{ instance }}] != -1
+    {{note("Copy pooled extra skeleton of pool slot %d merged in previous frame so it could be forced to vs-cb slots" | format(instance))}}
+    PoolExtraMergedSkeleton[$PoolInstanceID[{{ instance }}]] = copy PoolExtraMergedSkeletonRW[$PoolInstanceID[{{ instance }}]]
+endif
 {%- endfor %}
 
 [ResourceBlendBufferOverride]
 [ResourceExtraMergedSkeletonOverride]
 [ResourceMergedSkeletonOverride]
 
-{%- if bone_copy and (bone_copy.move_count or bone_copy.has_global_transform) %}
+{%- if bone_copy and (bone_copy.move_count or bone_copy.has_global_transform or bone_copy.count) %}
 
-{{note("Applies moved bones and picked global transform object to the pooled skeleton currently bound to cs-u6")}}
-[CommandListApplyBoneModifications]
+{{note("Applies moved bones, global transform and extra bones to the pooled skeleton currently bound to cs-u6")}}
+[CommandListApplySkeletonModifications]
 {%- if bone_copy.move_count %}
 ; [Moved bones] Rebuild accumulated deformations parent-to-child from target single deformations
 {{note("Number of modified original bones to process")}}
@@ -210,6 +207,20 @@ x1 = {{ bone_copy.original_bone_count }}
 {{note("Picked object transform in game coordinates")}}
 cs-t0 = ResourceBoneGlobalTransformBuffer
 run = CustomShaderBoneGlobalTransform
+{%- endif %}
+{%- if bone_copy.count %}
+; [Extra bones] Rebuild extra bones after moved bones and global transform, so a copy picks up the displaced motion of its source
+{{note("Number of extra bones to process")}}
+x1 = {{ bone_copy.count }}
+{{note("Number of original bones present in merged skeleton buffer")}}
+x2 = {{ bone_copy.original_bone_count }}
+{{note("Extra bones data")}}
+cs-t0 = ResourceBoneMatrixTargetBuffer
+cs-t1 = ResourceBoneCopyBuffer
+cs-t2 = ResourceBoneParentTargetBuffer
+cs-t3 = ResourceBoneGlobalTransformBuffer
+cs-t4 = ResourceBoneTrackBuffer
+run = CustomShaderBoneCopy
 {%- endif %}
 cs-u6 = null
 
@@ -245,22 +256,7 @@ gs = null
 dispatch = 1, 1, 1
 cs-t0 = null
 {%- endif %}
-{%- endif %}
-{%- if bone_copy and bone_copy.count %}
-
-{{note("Applies extra bones to the pooled skeleton currently bound to cs-u6")}}
-{{note("Extra bone copies source single motion and inherits its target parent deformation")}}
-[CommandListApplyExtraBones]
-{{note("Number of extra bones to process")}}
-x1 = {{ bone_copy.count }}
-{{note("Number of original bones present in merged skeleton buffer")}}
-x2 = {{ bone_copy.original_bone_count }}
-{{note("Extra bones data")}}
-cs-t0 = ResourceBoneMatrixTargetBuffer
-cs-t1 = ResourceBoneCopyBuffer
-cs-t2 = ResourceBoneParentTargetBuffer
-cs-t3 = ResourceBoneGlobalTransformBuffer
-run = CustomShaderBoneCopy
+{%- if bone_copy.count %}
 
 {{note("Fills matrices of the extra bones in the merged skeleton bound to cs-u6")}}
 [CustomShaderBoneCopy]
@@ -272,11 +268,12 @@ ds = null
 gs = null
 {{note("Single thread processes entries sequentially (parent before child)")}}
 dispatch = 1, 1, 1
-cs-u6 = null
 cs-t0 = null
 cs-t1 = null
 cs-t2 = null
 cs-t3 = null
+cs-t4 = null
+{%- endif %}
 {%- endif %}
 
 ; Resources: Mod Info -------------------------

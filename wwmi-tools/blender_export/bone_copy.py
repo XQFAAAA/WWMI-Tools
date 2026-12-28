@@ -34,6 +34,17 @@ REST_MATRIX_TOLERANCE = 1e-4
 # Tolerance used to detect whether the picked global transform object is non-identity
 TRANSFORM_TOLERANCE = 1e-6
 
+# Blender Damped Track track_axis enum order matches the shader axis vector table:
+# +X, +Y, +Z, -X, -Y, -Z
+DAMPED_TRACK_AXIS_INDEX = {
+    'TRACK_X': 0,
+    'TRACK_Y': 1,
+    'TRACK_Z': 2,
+    'TRACK_NEGATIVE_X': 3,
+    'TRACK_NEGATIVE_Y': 4,
+    'TRACK_NEGATIVE_Z': 5,
+}
+
 IDENTITY_TRANSFORM = numpy.hstack((numpy.eye(3, dtype=numpy.float64), numpy.zeros((3, 1), dtype=numpy.float64)))
 
 
@@ -129,6 +140,11 @@ class BoneCopyEntry:
     index: int
     source: Optional[int]
     name: str
+    # Optional Damped Track constraint of the extra bone, only used when its target is inside the
+    # original bones + extra bones range
+    damped_track_target: Optional[int] = None
+    damped_track_axis: int = 0
+    damped_track_influence: float = 0.0
 
 
 @dataclass
@@ -150,6 +166,11 @@ class BoneCopyData:
     @property
     def move_count(self) -> int:
         return len(self.moved_indices)
+
+    @property
+    def damped_track_count(self) -> int:
+        return sum(1 for entry in self.entries
+                   if entry.damped_track_target is not None and entry.damped_track_influence > 0.0)
 
     @property
     def has_global_transform(self) -> bool:
@@ -283,6 +304,44 @@ def verify_copy_bone(entry: BoneCopyEntry, original_bone_indices, original_bone_
                           f'复制源必须是原骨架中真实存在的骨骼')
 
 
+def get_damped_track_constraint(
+        target_armature,
+        bone,
+        original_bone_count: int,
+        extra_bone_indices: Dict[str, int]):
+    """Returns `(target index, track axis, influence)` of the first usable Damped Track constraint."""
+    pose_bone = target_armature.pose.bones.get(bone.name)
+    if pose_bone is None:
+        return None
+
+    for constraint in pose_bone.constraints:
+        if constraint.type != 'DAMPED_TRACK':
+            continue
+        if getattr(constraint, 'mute', False) or not getattr(constraint, 'enabled', True):
+            continue
+        influence = max(0.0, min(1.0, float(constraint.influence)))
+        if influence <= 0.0:
+            continue
+        if constraint.target != target_armature or not constraint.subtarget:
+            continue
+        target_bone = target_armature.data.bones.get(constraint.subtarget)
+        if target_bone is None:
+            continue
+
+        target_index = parse_original_bone_index(target_bone.name, original_bone_count)
+        if target_index is None:
+            target_index = extra_bone_indices.get(target_bone.name)
+        if target_index is None:
+            continue
+
+        axis_index = DAMPED_TRACK_AXIS_INDEX.get(constraint.track_axis)
+        if axis_index is None:
+            continue
+        return target_index, axis_index, influence
+
+    return None
+
+
 def collect_extra_bones(
         target_armature,
         original_bone_count: int,
@@ -301,10 +360,15 @@ def collect_extra_bones(
         index = extra_bone_indices.get(bone.name)
         if index is None:
             continue
+        track = get_damped_track_constraint(
+            target_armature, bone, original_bone_count, extra_bone_indices)
         entries.append(BoneCopyEntry(
             index=index,
             source=parse_extra_bone_copy_source(bone.name),
-            name=bone.name))
+            name=bone.name,
+            damped_track_target=None if track is None else track[0],
+            damped_track_axis=0 if track is None else track[1],
+            damped_track_influence=0.0 if track is None else track[2]))
 
     for entry in entries:
         if entry.source is not None:
@@ -446,6 +510,27 @@ def build_matrix_buffer(matrices: Dict[int, numpy.ndarray]) -> NumpyBuffer:
     return buffer
 
 
+def pack_damped_track_entries(entries: List[BoneCopyEntry]) -> numpy.ndarray:
+    """Packs Damped Track data parallel to BoneCopy.buf.
+
+    Layout of each uint32: bits 0-9 target bone index, bits 10-12 track axis, bits 16-31 influence.
+    Zero means the extra bone has no usable Damped Track constraint.
+    """
+    packed = numpy.zeros((len(entries),), dtype=numpy.uint32)
+    for position, entry in enumerate(entries):
+        if entry.damped_track_target is None or entry.damped_track_influence <= 0.0:
+            continue
+        influence16 = int(round(max(0.0, min(1.0, entry.damped_track_influence)) * 65535.0))
+        if influence16 <= 0:
+            continue
+        packed[position] = (
+            (entry.damped_track_target & 0x3FF)
+            | ((entry.damped_track_axis & 0x7) << 10)
+            | ((influence16 & 0xFFFF) << 16)
+        )
+    return packed
+
+
 def build_index_buffer(values: numpy.ndarray) -> NumpyBuffer:
     buffer = NumpyBuffer(BufferLayout([
         BufferSemantic(AbstractSemantic(Semantic.RawData, 0), DXGIFormat.R32_UINT),
@@ -558,9 +643,13 @@ def build_bone_buffers(
     if len(entries) > 0:
         buffers['BoneCopy'] = build_index_buffer(
             pack_entries([(entry.index, NO_BONE if entry.source is None else entry.source) for entry in entries]))
+        buffers['BoneTrack'] = build_index_buffer(pack_damped_track_entries(entries))
 
     global_info = ' with global object transform' if has_global_transform else ''
-    print(f'Bone copy module: {len(entries)} extra bone(s), {len(moved_indices)} affected original bone(s), '
+    track_count = sum(1 for entry in entries
+                      if entry.damped_track_target is not None and entry.damped_track_influence > 0.0)
+    print(f'Bone copy module: {len(entries)} extra bone(s), {track_count} damped track constraint(s), '
+          f'{len(moved_indices)} affected original bone(s), '
           f'{original_bone_count} original bone(s){global_info}')
 
     return buffers, BoneCopyData(
