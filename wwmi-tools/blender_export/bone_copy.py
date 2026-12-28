@@ -88,6 +88,8 @@ def build_extra_bone_index_map(
     vertex group names found in every source object) and then sorted by name, so components with
     different vertex group orders always refer to the same bone index. Legacy extra bones of the
     target armature (`553`, `553 copy 400`) are included even when no vertex group references them.
+    Extra bones used only as Damped Track targets (unweighted leaf bones indicating direction) are
+    included too, so the owner bone's constraint can resolve its target index.
     """
     include_all_extras = referenced_names is None
     referenced = set(referenced_names or ())
@@ -103,6 +105,31 @@ def build_extra_bone_index_map(
                     or bone.name in referenced
                     or is_legacy_extra_bone_name(bone.name, original_bone_count)):
                 candidates.add(bone.name)
+
+        # Include extra bones that are only used as Damped Track targets (unweighted leaf bones
+        # indicating direction), otherwise the owner bone's constraint has no target index
+        for bone in target_armature.data.bones:
+            if parse_original_bone_index(bone.name, original_bone_count) is not None:
+                continue
+            pose_bone = target_armature.pose.bones.get(bone.name)
+            if pose_bone is None:
+                continue
+            for constraint in pose_bone.constraints:
+                if constraint.type != 'DAMPED_TRACK':
+                    continue
+                if getattr(constraint, 'mute', False) or not getattr(constraint, 'enabled', True):
+                    continue
+                if float(constraint.influence) <= 0.0:
+                    continue
+                if constraint.target != target_armature or not constraint.subtarget:
+                    continue
+                if constraint.track_axis not in DAMPED_TRACK_AXIS_INDEX:
+                    continue
+                target_bone = target_armature.data.bones.get(constraint.subtarget)
+                if target_bone is None:
+                    continue
+                if parse_original_bone_index(target_bone.name, original_bone_count) is None:
+                    candidates.add(target_bone.name)
 
         missing = sorted(name for name in referenced if name not in target_bone_names)
         if missing:
