@@ -19,11 +19,9 @@ BONE_INDEX_LIMIT = 1024
 
 # Original game bones are named by their index (`0`, `1`, ...). Every other bone in the target
 # armature is an extra bone and gets its merged skeleton index assigned automatically. An extra
-# bone whose name ends with `copy <src>` repeats the motion of original bone `<src>`; the leading
-# legacy index in names like `553 copy 400` is ignored.
+# bone repeats the motion of an original bone when it has a Copy Transforms constraint (Local Space
+# for both owner and target) pointing at that original bone.
 PLAIN_BONE_NAME_PATTERN = re.compile(r'^\s*(\d+)\s*$')
-LEGACY_COPY_PATTERN = re.compile(r'^\s*(\d+)\s*copy\s*(\d+)\s*$', re.IGNORECASE)
-COPY_SUFFIX_PATTERN = re.compile(r'(?:^|\s)copy\s*(\d+)\s*$', re.IGNORECASE)
 
 # Value that marks missing parent / missing copy source in the exported buffers
 NO_BONE = 0xFFFF
@@ -59,23 +57,12 @@ def parse_original_bone_index(name: str, original_bone_count: int) -> Optional[i
     return index
 
 
-def parse_extra_bone_copy_source(name: str) -> Optional[int]:
-    """Copy source index of an extra bone, or None when the bone has no copy relation."""
-    match = LEGACY_COPY_PATTERN.match(name)
-    if match is not None:
-        return int(match.group(2))
-    match = COPY_SUFFIX_PATTERN.search(name)
-    if match is not None:
-        return int(match.group(1))
-    return None
-
-
 def is_legacy_extra_bone_name(name: str, original_bone_count: int) -> bool:
-    """Whether a target bone name uses the old extra bone naming (`553` / `553 copy 400`)."""
+    """Whether a target bone name uses the old extra bone naming (`553`)."""
     match = PLAIN_BONE_NAME_PATTERN.match(name)
     if match is not None:
         return int(match.group(1)) >= original_bone_count
-    return parse_extra_bone_copy_source(name) is not None
+    return False
 
 
 def build_extra_bone_index_map(
@@ -87,7 +74,7 @@ def build_extra_bone_index_map(
     Extra bones are collected across all components first (`referenced_names` are the extra bone
     vertex group names found in every source object) and then sorted by name, so components with
     different vertex group orders always refer to the same bone index. Legacy extra bones of the
-    target armature (`553`, `553 copy 400`) are included even when no vertex group references them.
+    target armature (`553`) are included even when no vertex group references them.
     Extra bones used only as Damped Track targets (unweighted leaf bones indicating direction) are
     included too, so the owner bone's constraint can resolve its target index.
     """
@@ -369,6 +356,41 @@ def get_damped_track_constraint(
     return None
 
 
+def get_copy_transforms_source(
+        target_armature,
+        bone,
+        original_bone_count: int) -> Optional[int]:
+    """Copy source original bone index of the extra bone, or None when it has no Copy Transforms constraint.
+
+    Only a Copy Transforms constraint of the same armature is used, and both the owner and the target
+    must be in Local Space so the copied motion is the source bone's single deformation in its own
+    rest frame.
+    """
+    pose_bone = target_armature.pose.bones.get(bone.name)
+    if pose_bone is None:
+        return None
+
+    for constraint in pose_bone.constraints:
+        if constraint.type != 'COPY_TRANSFORMS':
+            continue
+        if getattr(constraint, 'mute', False) or not getattr(constraint, 'enabled', True):
+            continue
+        if float(constraint.influence) <= 0.0:
+            continue
+        if constraint.target != target_armature or not constraint.subtarget:
+            continue
+        if constraint.owner_space != 'LOCAL' or constraint.target_space != 'LOCAL':
+            continue
+        source_index = parse_original_bone_index(constraint.subtarget, original_bone_count)
+        if source_index is None:
+            raise ConfigError('bone_copy_target_armature',
+                              f'骨骼 `{bone.name}` 的「复制变换」约束目标 `{constraint.subtarget}` 不是原骨架中的编号骨骼\n'
+                              f'复制变换约束必须指向原骨骼（编号 0-{original_bone_count - 1}），且拥有者和目标都用局部空间')
+        return source_index
+
+    return None
+
+
 def collect_extra_bones(
         target_armature,
         original_bone_count: int,
@@ -391,7 +413,7 @@ def collect_extra_bones(
             target_armature, bone, original_bone_count, extra_bone_indices)
         entries.append(BoneCopyEntry(
             index=index,
-            source=parse_extra_bone_copy_source(bone.name),
+            source=get_copy_transforms_source(target_armature, bone, original_bone_count),
             name=bone.name,
             damped_track_target=None if track is None else track[0],
             damped_track_axis=0 if track is None else track[1],
@@ -654,7 +676,7 @@ def build_bone_buffers(
         raise ConfigError('bone_copy_target_armature',
                           f'骨架 `{target_armature.name}` 中既没有超出原骨架范围的额外骨骼，'
                           f'也没有与原骨架摆放松弛位置不同的骨骼，且「整体变换」对象为空或变换为单位矩阵\n'
-                          f'额外骨骼可使用任意名称（如 `extra-a`），名称以 `copy 67` 结尾时复制 67 号原骨骼的运动')
+                          f'额外骨骼可使用任意名称（如 `extra-a`），添加指向原骨骼的「复制变换」约束（拥有者和目标均为局部空间）时复制该原骨骼的运动')
 
     buffers = {
         'BoneMatrixOrigin': build_matrix_buffer(origin_matrices),

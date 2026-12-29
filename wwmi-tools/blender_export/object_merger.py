@@ -101,7 +101,7 @@ class ObjectMerger:
     # Optional per-component UV layer name to calculate tangents from when `bake_tangent_data`
     # is enabled ({component_id: uv_layer_name})
     tangent_uv_map: Optional[Dict[int, str]] = None
-    # If enabled, vertex groups of the extra bones (arbitrary names, `553` or `553 copy 67`) are
+    # If enabled, vertex groups of the extra bones (arbitrary names or legacy `553`) are
     # kept in the merged object instead of being discarded, so their weights reference the indices
     # filled by the BoneCopy compute shader at runtime
     keep_extra_bone_vertex_groups: bool = False
